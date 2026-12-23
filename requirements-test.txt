@@ -1,6 +1,6 @@
 httpx>=0.28,<1
 icalendar>=7.3,<8
-pytest>=8
+pytest>=9.2.0
 python-dateutil
 radicale>=3.9,<4
 recurring-ical-events>=3.10,<4
