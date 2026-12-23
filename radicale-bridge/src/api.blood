@@ -115,8 +115,13 @@ priv fn answer(s: Settings, route: u32, req: http.Request) -> http.Response
 // Finding things
 
 priv fn calendars_for(s: Settings, kind: str) -> Vec<Collection> needs { Outside } fails { DavError } {
+    holding(s, collections(s.account)?, kind)
+}
+
+/// The exposed calendars among `all` that take items of `kind`.
+priv fn holding(s: Settings, all: Vec<Collection>, kind: str) -> Vec<Collection> {
     let out: Vec<Collection> = []
-    for c in collections(s.account)? {
+    for c in all {
         if c.is_calendar && c.kinds.contains(kind) && (s.calendars.len() == 0 || s.calendars.contains(c.id)) { out.push(c.clone()) }
     }
     out
@@ -150,7 +155,7 @@ priv struct Found {
 
 /// Searches the collection: file names need not match uids.
 priv fn find_item(s: Settings, calendar: Collection, uid: str, kind: str) -> Found needs { Outside } fails { Problem, DavError } {
-    for item in items(s.account, calendar.href, kind, .None)? {
+    for item in items(s.account, calendar.href, kind)? {
         let .Some(root) = parse_ical(item.data) else { continue }
         let .Some(index) = master_index(root, kind) else { continue }
         if (text(root.kids[index], "UID") ?? "") == uid { return Found { item: item.clone(), root, index } }
@@ -202,8 +207,9 @@ priv fn list_events(s: Settings, mut z: Zones, now: i64, req: http.Request) -> E
     let (from, to) = (unix(z, first), unix(z, last))
 
     let found: Vec<Sortable<EventJson>> = []
+    let all = collections(s.account)?
     if birthdays && only.len() == 0 {
-        for c in collections(s.account)? {
+        for c in all {
             if !c.is_address_book || (s.address_books.len() > 0 && !s.address_books.contains(c.id)) { continue }
             let people = birthdays_in(ask(s.account, "GET", c.href, "", "")?)
             for e in birthday_entries(z, now, people, today - past, today + days) {
@@ -212,9 +218,13 @@ priv fn list_events(s: Settings, mut z: Zones, now: i64, req: http.Request) -> E
             }
         }
     }
-    let calendars: Vec<Collection> = if only.len() > 0 { [calendar_of(s, only, "VEVENT")?] } else { calendars_for(s, "VEVENT")? }
+    let calendars = holding(s, all, "VEVENT")
+    if only.len() > 0 {
+        calendars.retain { c => c.id == only }
+        if calendars.len() == 0 { fail Problem { status: 404, message: "Calendar '$only' not found or does not hold VEVENT" } }
+    }
     for c in calendars {
-        for item in items(s.account, c.href, "VEVENT", .Some((from, to)))? {
+        for item in items(s.account, c.href, "VEVENT")? {
             let .Some(root) = parse_ical(item.data) else { continue }
             for o in occurrences(mut z, root, from, to) {
                 found.push(Sortable { at: unix(z, o.start), row: event_json(z, now, o.comp, c.id, o.start, o.end, o.recurring) })
@@ -262,7 +272,7 @@ priv fn list_todos(s: Settings, mut z: Zones, now: i64, req: http.Request) -> To
     let found: Vec<Sortable<TodoJson>> = []
     let open: u64 = 0
     for c in calendars {
-        for item in items(s.account, c.href, "VTODO", .None)? {
+        for item in items(s.account, c.href, "VTODO")? {
             let .Some(root) = parse_ical(item.data) else { continue }
             let .Some(index) = master_index(root, "VTODO") else { continue }
             if !include_completed && !is_open(root.kids[index]) { continue }

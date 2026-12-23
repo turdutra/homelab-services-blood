@@ -112,7 +112,7 @@ priv fn parse_xml(text: str) -> Node fails { DavError } {
         }
     }
     if open.len() != 1 { fail DavError { message: "Radicale's reply was cut off" } }
-    open[0].clone()
+    open.pop() catch { _ => fail DavError { message: "Radicale sent invalid XML" } }
 }
 
 /// The first element called `name` below `n`.
@@ -193,19 +193,17 @@ priv fn collections(a: Account) -> Vec<Collection>
     out
 }
 
-/// Every object of `kind` in a calendar, or those touching `[from, to)`.
-priv fn items(a: Account, href: str, kind: str, window: Option<(i64, i64)>) -> Vec<Item>
+/// Every object of `kind` in a calendar. Radicale could pick those in a time window, but takes
+/// several times longer to do so than to send everything.
+priv fn items(a: Account, href: str, kind: str) -> Vec<Item>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { DavError }
 {
-    let range = match window {
-        .Some((from, to)) => "<C:time-range start=\"${utc_stamp(from)}\" end=\"${utc_stamp(to)}\"/>",
-        .None => "",
-    }
-    let body = "<?xml version=\"1.0\"?><C:calendar-query xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><prop><getetag/><C:calendar-data/></prop><C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"$kind\">$range</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"
+    let body = "<?xml version=\"1.0\"?><C:calendar-query xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><prop><getetag/><C:calendar-data/></prop><C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"$kind\"/></C:comp-filter></C:filter></C:calendar-query>"
     let root = parse_xml(ask(a, "REPORT", href, "${XML_HEADERS}Depth: 1\r\n", body)?)?
     let out: Vec<Item> = []
-    let .Some(all) = find(root, "multistatus") else { return out }
-    for r in all.kids {
+    if root.kids.len() == 0 { return out }
+    // Not `find`: it would copy the whole reply once more.
+    for r in root.kids[root.kids.len() - 1].kids {
         let .Some(data) = find(r, "calendar-data") else { continue }
         if data.text.trim().len() == 0 { continue }
         out.push(Item { href: path_of(a, text_at(r, "href")), etag: text_at(r, "getetag"), data: data.text.clone() })
