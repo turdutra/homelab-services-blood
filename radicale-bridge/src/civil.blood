@@ -1,0 +1,105 @@
+/// Calendar arithmetic on day numbers (days since 1970-01-01) and wall-clock seconds.
+namespace radicale_bridge
+
+priv const DAY: i64 = 86400
+
+@derive(Copy)
+priv struct Ymd {
+    y: i64,
+    m: i64,
+    d: i64,
+}
+
+priv fn div_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+priv fn mod_floor(a: i64, b: i64) -> i64 { a - div_floor(a, b) * b }
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+priv fn day_number(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = div_floor(yy, 400)
+    let yoe = yy - era * 400
+    let shifted = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * shifted + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+priv fn ymd(day: i64) -> Ymd {
+    let z = day + 719468
+    let era = div_floor(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    Ymd { y: yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+priv fn is_leap(y: i64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+
+priv fn month_len(y: i64, m: i64) -> i64 {
+    match m {
+        2 => if is_leap(y) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// 0 = Monday.
+priv fn weekday(day: i64) -> i64 { mod_floor(day + 3, 7) }
+
+priv fn valid_date(y: i64, m: i64, d: i64) -> bool {
+    y >= 1 && y <= 9999 && m >= 1 && m <= 12 && d >= 1 && d <= month_len(y, m)
+}
+
+priv fn push_padded(mut out: str, n: i64, width: u64) {
+    std.text.push_u64_pad_start(mut out, n.to_u64(), width, std.text.Char('0'))
+}
+
+/// `2026-12-22`, or `20261222` with an empty separator.
+priv fn date_text(day: i64, sep: str) -> str {
+    let c = ymd(day)
+    let out = ""
+    push_padded(mut out, c.y, 4)
+    out.push(sep)
+    push_padded(mut out, c.m, 2)
+    out.push(sep)
+    push_padded(mut out, c.d, 2)
+    out
+}
+
+/// `10:05:00`, or `100500` with an empty separator.
+priv fn clock_text(wall: i64, sep: str) -> str {
+    let s = mod_floor(wall, DAY)
+    let out = ""
+    push_padded(mut out, s / 3600, 2)
+    out.push(sep)
+    push_padded(mut out, s / 60 % 60, 2)
+    out.push(sep)
+    push_padded(mut out, s % 60, 2)
+    out
+}
+
+/// `10:05`.
+priv fn hour_minute(wall: i64) -> str {
+    let t = clock_text(wall, ":")
+    t[0..5].clone()
+}
+
+priv const WEEKDAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// The number written in `s[from..from + len]`, if those are all digits.
+priv fn digits(s: str, from: u64, len: u64) -> Option<i64> {
+    if from + len > s.len() { return .None }
+    let n: i64 = 0
+    for i in from..from + len {
+        let c = s.byte(i)
+        if !std.text.is_ascii_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(n)
+}

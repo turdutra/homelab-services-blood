@@ -1,0 +1,143 @@
+/// The three Immich endpoints this tool uses.
+namespace face_to_album
+
+priv const PAGE_SIZE: u64 = 1000
+/// Immich accepts more, but 500 keeps each request small.
+priv const CHUNK: u64 = 500
+priv const MAX_REPLY: u64 = 268_435_456
+
+priv struct Asset {
+    id: str,
+    people: Vec<str>,
+}
+
+/// A request Immich refused, or that never got an answer.
+priv struct ApiError {
+    message: str,
+}
+
+@derive(std.Json)
+priv struct PersonRow {
+    id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct AssetRow {
+    id: Option<str> = .None,
+    people: Option<Vec<PersonRow>> = .None,
+}
+
+@derive(std.Json)
+priv struct AssetPage {
+    items: Option<Vec<AssetRow>> = .None,
+    @std.Json(rename: "nextPage") next_page: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct SearchReply {
+    assets: Option<AssetPage> = .None,
+}
+
+@derive(std.Json)
+priv struct SearchQuery {
+    @std.Json(rename: "personIds", omit_empty: true) person_ids: Option<Vec<str>> = .None,
+    @std.Json(rename: "albumIds", omit_empty: true) album_ids: Option<Vec<str>> = .None,
+    @std.Json(rename: "withPeople", omit_empty: true) with_people: Option<bool> = .None,
+    @std.Json(rename: "withExif", omit_empty: true) with_exif: Option<bool> = .None,
+    @std.Json(rename: "createdAfter", omit_empty: true) created_after: Option<str> = .None,
+    @std.Json(rename: "type", omit_empty: true) asset_type: Option<str> = .None,
+    page: u64 = 1,
+    size: u64 = PAGE_SIZE,
+}
+
+@derive(std.Json)
+priv struct IdList {
+    ids: Vec<str>,
+}
+
+priv fn request(o: Options, method: http.Method, path: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.new(method, "${o.server}$path")
+        .with_json_body(body)
+        .with_header("x-api-key", o.key)?
+        .with_header("Accept", "application/json")?
+        .with_max_response_bytes(MAX_REPLY)
+        .with_timeout(http.ClientTimeout { headers_ms: 300_000, total_ms: 600_000 })
+}
+
+priv fn call(o: Options, method: http.Method, path: str, body: str, what: str) -> str
+    needs { http.Client } fails { ApiError }
+{
+    let req = request(o, method, path, body) catch {
+        _ => fail ApiError { message: "$what: the API key is not a valid header value" },
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail ApiError { message: "$what: ${e.describe()}" },
+    }
+    let text = std.text.from_utf8_lossy(resp.bytes())
+    if resp.status != 200 {
+        fail ApiError { message: "$what. Status code: ${resp.status}, Response text: $text" }
+    }
+    text
+}
+
+/// The page number after `page`, which Immich sends as text (`"2"`) or a number.
+priv fn next_page(page: AssetPage) -> Option<u64> {
+    let .Some(v) = page.next_page else { return .None }
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_str() is .Some(s) { return try { .Some(std.text.parse_u64(s)?) } catch { _ => .None } }
+    .None
+}
+
+priv fn search(o: Options, move query: SearchQuery, what: str) -> Vec<Asset> needs { http.Client, std.sys.Stdio } fails { ApiError } {
+    let found: Vec<Asset> = []
+    loop {
+        trace(o, "$what (page ${query.page})")
+        let text = call(o, .Post, "/api/search/metadata", std.json.encode(query), "Failed to $what")?
+        let reply = std.json.decode<SearchReply>(text) catch {
+            e => fail ApiError { message: "$what: unexpected reply: ${e.format()}" },
+        }
+        let .Some(page) = reply.assets else { break }
+        if page.items is .Some(rows) {
+            for row in rows {
+                let .Some(id) = row.id else { continue }
+                let people: Vec<str> = []
+                if row.people is .Some(list) {
+                    for p in list {
+                        if p.id is .Some(pid) { people.push(pid.clone()) }
+                    }
+                }
+                found.push(Asset { id: id.clone(), people: move people })
+            }
+        }
+        // A page number that does not advance would loop forever.
+        let .Some(next) = next_page(page) else { break }
+        if next <= query.page { break }
+        query.page = next
+    }
+    found
+}
+
+/// Every asset showing all of `people`, with everyone recognized in each.
+priv fn assets_of(o: Options, people: Vec<str>, created_after: Option<str>) -> Vec<Asset>
+    needs { http.Client, std.sys.Stdio } fails { ApiError }
+{
+    let query = SearchQuery {
+        person_ids: .Some(people.clone()),
+        with_people: .Some(true),
+        with_exif: .Some(false),
+        created_after: created_after.clone(),
+        asset_type: o.asset_type.clone(),
+    }
+    let found = search(o, move query, "search assets of ${std.text.join(people, ", ")}")?
+    trace(o, "Assets fetched: ${found.len()}")
+    found
+}
+
+/// Immich 3 no longer lists an album's assets on the album itself, so this searches by album.
+priv fn album_assets(o: Options) -> Vec<Asset> needs { http.Client, std.sys.Stdio } fails { ApiError } {
+    search(o, SearchQuery { album_ids: .Some([o.album.clone()]) }, "list album assets")?
+}
+
+priv fn change_album(o: Options, method: http.Method, ids: Vec<str>, what: str) needs { http.Client } fails { ApiError } {
+    let _ = call(o, method, "/api/albums/${o.album}/assets", std.json.encode(IdList { ids: ids.clone() }), what)?
+}

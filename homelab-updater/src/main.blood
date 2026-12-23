@@ -1,0 +1,211 @@
+/// Shows pending updates for homelab machines and installs them on request.
+namespace homelab_updater
+
+priv const RUNNERS: u64 = 16
+
+priv const HEALTH: u32 = 1
+priv const LIST: u32 = 2
+priv const CHECK: u32 = 3
+priv const UPDATE: u32 = 4
+priv const REBOOT: u32 = 5
+priv const JOB: u32 = 6
+priv const RELOAD: u32 = 7
+
+priv fn routes() -> Vec<service.Route> {
+    [
+        service.Route { method: .Get, path: "/health", id: HEALTH },
+        service.Route { method: .Get, path: "/targets", id: LIST },
+        service.Route { method: .Post, path: "/targets/{id}/check", id: CHECK },
+        service.Route { method: .Post, path: "/targets/{id}/update", id: UPDATE },
+        service.Route { method: .Post, path: "/targets/{id}/reboot", id: REBOOT },
+        service.Route { method: .Get, path: "/jobs/{id}", id: JOB },
+        service.Route { method: .Post, path: "/reload", id: RELOAD },
+    ]
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Health { ok: bool, config_error: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TargetList {
+    targets: Vec<TargetJson>,
+    updates: u64,
+    machines_with_updates: u64,
+    running: u64,
+    reboot_required: u64,
+    config_error: str,
+}
+
+@derive(std.Json)
+priv struct Reloaded { targets: u64 }
+
+priv struct Problem {
+    status: u16,
+    message: str,
+}
+
+priv layer Updater(settings: Settings, move state: Shared<Mutex<State>>, move wake: Shared<std.sync.Semaphore>): http.WorkerHandler
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == HEALTH {
+            let fault = Shared.with_mutex(state) { mut s => s.config_error.clone() }
+            return http.Outcome.Reply(http.Response.json(200, Health { ok: fault.len() == 0, config_error: fault }))
+        }
+        if service.refuse(req, settings.token) is .Some(no) { return http.Outcome.Reply(no) }
+        http.Outcome.Reply(answer(settings, state, wake, meta.route_id, req) catch {
+            Problem { status, message } => service.error(status, message),
+            Busy { message } => service.error(409, message),
+        })
+    }
+}
+
+priv fn answer(settings: Settings, state: Shared<Mutex<State>>, wake: Shared<std.sync.Semaphore>, route: u32, req: http.Request) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Problem, Busy }
+{
+    if route == LIST { return http.Response.json(200, list_targets(state)) }
+    if route == RELOAD {
+        // Re-reads targets.yml without a restart.
+        load(settings, state)
+        let (n, fault) = Shared.with_mutex(state) { mut s => (s.config.targets.len(), s.config_error.clone()) }
+        if fault.len() > 0 { fail Problem { status: 422, message: fault } }
+        return http.Response.json(200, Reloaded { targets: n })
+    }
+    let id = service.param(req, 0)
+    if route == JOB {
+        let job = Shared.with_mutex(state) { mut s =>
+            let found: Option<JobJson> = .None
+            for j in s.jobs {
+                if j.id == id { found = .Some(job_json(j, true)) }
+            }
+            found
+        }
+        let .Some(json) = job else { fail Problem { status: 404, message: "unknown job" } }
+        return http.Response.json(200, json)
+    }
+    let t = target_of(state, id)?
+    if route == CHECK { return http.Response.json(200, start_job(state, wake, t, .Check, "")?) }
+    if route == REBOOT {
+        if !t.allow_reboot { fail Problem { status: 403, message: "reboot is disabled for ${t.name}" } }
+        return http.Response.json(200, start_job(state, wake, t, .Reboot, "")?)
+    }
+    if !t.allow_update { fail Problem { status: 403, message: "updates are disabled for ${t.name}" } }
+    let item = item_in(req)?
+    if item.len() > 0 && t.kind != "truenas" {
+        fail Problem { status: 422, message: "single-item updates are only supported for TrueNAS apps" }
+    }
+    http.Response.json(200, start_job(state, wake, t, .Update, item)?)
+}
+
+/// `item` of the optional JSON body. Anything malformed is refused: read as "no item", it would
+/// update everything.
+priv fn item_in(req: http.Request) -> str fails { Problem } {
+    if req.body_bytes().len == 0 { return "" }
+    let bad = Problem { status: 422, message: "the body must be a JSON object with an optional text 'item'" }
+    let v = std.json.Value.parse_bytes(req.body_bytes()) catch { _ => fail bad }
+    if v.is_null() { return "" }
+    if !v.is_object() { fail bad }
+    let .Some(item) = v.get_view("item") else { return "" }
+    if item.is_null() { return "" }
+    let .Some(name) = item.as_str() else { fail bad }
+    name
+}
+
+priv fn target_of(state: Shared<Mutex<State>>, id: str) -> Target fails { Problem } {
+    let config = Shared.with_mutex(state) { mut s => s.config.clone() }
+    for t in config.targets {
+        if t.id == id { return t.clone() }
+    }
+    fail Problem { status: 404, message: "unknown target '$id'" }
+}
+
+priv fn list_targets(state: Shared<Mutex<State>>) -> TargetList needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    Shared.with_mutex(state) { mut s =>
+        let out = TargetList { targets: [], updates: 0, machines_with_updates: 0, running: 0, reboot_required: 0, config_error: s.config_error.clone() }
+        for t in s.config.targets {
+            let j = target_json(s, t, now)
+            out.updates += j.update_count
+            if j.update_count > 0 { out.machines_with_updates += 1 }
+            if j.running { out.running += 1 }
+            if j.reboot_required { out.reboot_required += 1 }
+            out.targets.push(j)
+        }
+        out
+    }
+}
+
+/// Reads `targets.yml`. A broken file keeps the previous targets and is reported by `/health`.
+priv fn load(settings: Settings, state: Shared<Mutex<State>>) needs { std.sys.Fs } {
+    let config = try load_config(settings.config_file)
+    Shared.with_mutex(state) { mut s =>
+        match config {
+            .Ok(c) => {
+                s.config = c.clone()
+                s.config_error = ""
+            },
+            .Err(e) => { s.config_error = e.message.clone() },
+        }
+    }
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.len() == 0 { fallback.clone() } else { v }
+}
+
+priv fn settings() -> Settings needs { std.sys.Env } {
+    Settings {
+        config_file: env_or("CONFIG_FILE", "/config/targets.yml"),
+        data_dir: env_or("DATA_DIR", "/data"),
+        ssh_key_file: env_or("SSH_KEY_FILE", "/config/id_ed25519"),
+        ssh_binary: env_or("SSH_BINARY", "ssh"),
+        token: env_or("BRIDGE_TOKEN", ""),
+        ntfy_url: env_or("NTFY_URL", ""),
+        ntfy_token: env_or("NTFY_TOKEN", ""),
+        env: std.sys.Env.snapshot(),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
+        if (std.os.args().get_cloned(0) ?? "") == "--health" { return if service.healthy() { 0 } else { 1 } }
+        let signals = service.watch_signals() catch {
+            service.ServeError { message } => {
+                std.sys.Stdio.eprintln("homelab-updater: $message")
+                return 1
+            },
+        }
+        let s = settings()
+        let state = Shared.new_mutex(State { config: Config { targets: [] }, results: load_results(s), jobs: [], pending: [] })
+        defer Shared.release_mutex(move state)
+        let wake = Shared.new(std.sync.Semaphore.new(0))
+        defer wake.release()
+        load(s, state)
+        let first_delay = std.text.parse_u64(env_or("FIRST_CHECK_DELAY", "15")) ?? 15
+        let scheduled = env_or("DISABLE_SCHEDULER", "") != "1"
+        let port = service.port()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..RUNNERS { tasks.push_linear(fork { run_jobs(s, state, wake) }) }
+            if scheduled { tasks.push_linear(fork { schedule(state, wake, first_delay) }) }
+            let code: u8 = provide { Updater(s, move state.share(), move wake.share()) } {
+                try {
+                    service.serve(port, routes(), move signals)?
+                    0
+                } catch {
+                    service.ServeError { message } => {
+                        std.sys.Stdio.eprintln("homelab-updater: $message")
+                        1
+                    },
+                }
+            }
+            // An update can run for hours; the container must still stop at once.
+            std.sys.Process.exit(code)
+            Vec.drain_with(move tasks) { move t => t.join_ok() }
+        }
+        0
+    }
+}

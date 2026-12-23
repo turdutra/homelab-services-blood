@@ -1,0 +1,118 @@
+/// The JSON API server both services run on.
+namespace service
+
+priv const WORKERS: u64 = 8
+/// The framework drops the connection on a larger reply.
+priv const MAX_REPLY: u64 = 67_108_864
+
+pub struct Route {
+    method: http.Method,
+    path: str,
+    id: u32,
+}
+
+@derive(std.Json)
+priv struct Detail {
+    detail: str,
+}
+
+/// `{"detail": message}`, the error shape the Homarr widgets show.
+pub fn error(status: u16, message: str) -> http.Response {
+    http.Response.json(status, Detail { detail: message.clone() })
+}
+
+/// The reply to a request without the right `Authorization: Bearer` token, or nothing.
+pub fn refuse(req: http.Request, token: str) -> Option<http.Response> {
+    if token.len() == 0 { return .Some(error(500, "BRIDGE_TOKEN is not configured")) }
+    let given = req.header("Authorization") ?? ""
+    if std.crypto.ct_eq(given, "Bearer $token") { .None } else { .Some(error(401, "Invalid token")) }
+}
+
+/// The value of query parameter `key`.
+pub fn query(req: http.Request, key: str) -> Option<str> {
+    let raw = std.text.from_utf8_lossy(req.query())
+    try { .Some(std.url.query_param(raw, key)?) } catch { _ => .None }
+}
+
+/// The decoded path parameter at `idx`.
+pub fn param(req: http.Request, idx: u64) -> str {
+    let raw = req.param(idx) ?? ""
+    let out = ""
+    std.url.decode_segment(raw, mut out) catch { _ => return raw }
+    out
+}
+
+priv layer Api(routes: Vec<Route>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for r in routes { b.add_with_plan(r.method, r.path, r.id, http.BodyPlan.Worker {})? }
+    }
+
+    /// Requests no route matches.
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let text = if meta.match_status == 405 { "Method Not Allowed" } else { "Not Found" }
+        http.Outcome.Reply(error(meta.match_status, text))
+    }
+}
+
+pub struct ServeError {
+    message: str,
+}
+
+/// Starts watching for SIGINT and SIGTERM. Call this before starting any task: threads that are
+/// already running would still be ended by the signal itself.
+pub fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { ServeError } {
+    std.sys.Signals.open([.Int, .Term]) catch { e => fail ServeError { message: "cannot watch signals: ${e.kind}" } }
+}
+
+/// Serves `routes` on every interface until a signal arrives. Handlers run on workers, so a slow
+/// upstream holds up neither other requests nor the health check.
+pub fn serve(port: u16, routes: Vec<Route>, move signals: std.sys.SignalWatcher)
+    needs { http.WorkerHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { ServeError }
+{
+    defer close_signals(move signals)
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: WORKERS, max_response_bytes: MAX_REPLY }) catch {
+        _ => fail ServeError { message: "cannot start $WORKERS workers on this host" },
+    }
+    defer pool.release()
+    let config = http.ServerConfig { addr: http.ANY_ADDR, port, max_conns: 256 }
+    let (server, handle) = http.BoundServer.bind(config) catch {
+        e => fail ServeError { message: "cannot listen on port $port: ${e.kind}" },
+    }
+    defer handle.release()
+    let fault: str = provide { http.SseHub.None } {
+        scope {
+            let workers = fork { pool.run() }
+            defer pool.close()
+            let ended: str = provide { http.WorkerLane.FromPool(pool), Api(routes), http.Ticker.None, http.PipeLane.None } {
+                try {
+                    server.run_on_signals(signals)?
+                    ""
+                } catch {
+                    std.sys.IoError { kind, .. } => "$kind",
+                    _ => "two routes conflict",
+                }
+            }
+            pool.close()
+            workers.join_ok()
+            ended
+        }
+    }
+    if fault.len() > 0 { fail ServeError { message: "the server stopped: $fault" } }
+}
+
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+/// The port from `$PORT`, or 8080.
+pub fn port() -> u16 needs { std.sys.Env } {
+    let n = std.text.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
+    if n > 65535 { 8080 } else { n.to_u16() }
+}
+
+/// Whether the server on this machine answers; the images' health check, which have no curl.
+pub fn healthy() -> bool needs { http.Client, std.sys.Env } {
+    let req = http.ClientRequest.get("http://127.0.0.1:${port()}/health").with_timeout(http.ClientTimeout { total_ms: 4_000 })
+    let resp = http.Client.execute(req) catch { _ => return false }
+    resp.status == 200
+}

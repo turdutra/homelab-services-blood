@@ -1,0 +1,126 @@
+/// Keeps an Immich album in sync with the photos of one or more people.
+///
+/// A Blood port of https://github.com/romainrbr/immich-face-to-album with the same options.
+namespace face_to_album
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(help: "Your Immich API key", value_name: "KEY") key: str,
+    @cli.Command(help: "Your Immich server URL", value_name: "URL") server: str,
+    @cli.Command(help: "ID of a person to copy from (repeatable)", value_name: "ID") face: Vec<str>,
+    @cli.Command(help: "ID of a person to exclude (repeatable)", value_name: "ID") skip_face: Vec<str>,
+    @cli.Command(help: "ID of the album to copy to", value_name: "ID") album: str,
+    @cli.Command(help: "State file for incremental sync (default: ~/.config/immich-face-to-album/state.json)", value_name: "PATH") state_file: Option<str>,
+    @cli.Command(help: "Print every step") verbose: bool,
+    @cli.Command(help: "Sync again every N seconds (0 = run once)", default: "0", value_name: "N") run_every_seconds: u64,
+    @cli.Command(help: "Only assets showing all given people") require_all_faces: bool,
+    @cli.Command(help: "Only assets showing nobody but the given people") no_other_faces: bool,
+    @cli.Command(help: "Only assets of this type: IMAGE, VIDEO, AUDIO or OTHER", value_name: "TYPE") asset_type: Option<str>,
+    @cli.Command(help: "Remove album assets that do not match") remove_non_matching: bool,
+    @cli.Command(help: "Ignore saved state and scan everything") full_scan: bool,
+}
+
+priv struct Options {
+    key: str,
+    server: str,
+    faces: Vec<str>,
+    skip_faces: Vec<str>,
+    album: str,
+    state_file: str,
+    verbose: bool,
+    require_all_faces: bool,
+    no_other_faces: bool,
+    asset_type: Option<str>,
+    remove_non_matching: bool,
+    full_scan: bool,
+}
+
+priv struct BadOption {
+    message: str,
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+priv fn trace(o: Options, line: str) needs { std.sys.Stdio } {
+    if o.verbose { say(line) }
+}
+
+priv fn unique(ids: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = []
+    for id in ids { let _ = seen.insert(id.clone()) }
+    seen.items()
+}
+
+priv fn options_from(c: Cli, home: str) -> Options fails { BadOption } {
+    if c.face.len() == 0 { fail BadOption { message: "Missing option '--face'" } }
+    if c.asset_type is .Some(kind) {
+        if !(kind == "IMAGE" || kind == "VIDEO" || kind == "AUDIO" || kind == "OTHER") {
+            fail BadOption { message: "Invalid value for '--asset-type': '$kind' is not one of IMAGE, VIDEO, AUDIO, OTHER" }
+        }
+    }
+    let server = c.server.clone()
+    while server.ends_with("/") { server = server[0..server.len() - 1].clone() }
+    Options {
+        key: c.key.clone(),
+        server,
+        faces: unique(c.face),
+        skip_faces: c.skip_face.clone(),
+        album: c.album.clone(),
+        state_file: c.state_file.clone() ?? "$home/.config/immich-face-to-album/state.json",
+        verbose: c.verbose,
+        require_all_faces: c.require_all_faces,
+        no_other_faces: c.no_other_faces,
+        asset_type: c.asset_type.clone(),
+        remove_non_matching: c.remove_non_matching,
+        full_scan: c.full_scan,
+    }
+}
+
+priv fn wait_seconds(w: std.sys.SignalWatcher, seconds: u64) -> bool needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.wait(w, .Some(seconds * 1_000_000_000))? is .Some(_)
+}
+
+priv fn run(o: Options, every: u64) -> u8
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { ApiError, std.sys.IoError }
+{
+    if every == 0 {
+        sync(o)?
+        return 0
+    }
+    // As a container's first process this would otherwise ignore SIGTERM and be killed instead.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    loop {
+        sync(o)?
+        say("Waiting $every second(s) before next execution...")
+        if wait_seconds(signals, every)? { break }
+    }
+    say("Stop requested. Ending repeated execution.")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = try { cli.try_parse_env_as<Cli>("immich-face-to-album", "0.1.0")? } catch { u => return cli.report(u) }
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(config) } {
+        try {
+            run(options_from(args, std.sys.Env.var("HOME") ?? ".")?, args.run_every_seconds)?
+        } catch {
+            BadOption { message } => {
+                std.sys.Stdio.eprintln("Error: $message")
+                2
+            },
+            ApiError { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                1
+            },
+        }
+    }
+}

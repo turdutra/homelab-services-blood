@@ -1,0 +1,319 @@
+/// Dates and times with their time zones.
+namespace radicale_bridge
+
+/// What DTSTART and the like hold: a whole day, or a wall-clock time in a zone.
+@derive(Copy)
+priv enum When {
+    Day { day: i64 },
+    /// `wall` is seconds since 1970-01-01T00:00 on the zone's own clock.
+    Time { wall: i64, zone: u64 },
+}
+
+/// A change of UTC offset, from a VTIMEZONE.
+@derive(Copy)
+priv struct Onset {
+    wall: i64,
+    offset: i64,
+}
+
+priv enum Rules {
+    Tz { tz: time.TimeZone },
+    /// Sorted; the first entry also covers everything before it.
+    Onsets { list: Vec<Onset> },
+}
+
+priv struct Zone {
+    /// The TZID as written in calendars.
+    name: str,
+    rules: Rules,
+}
+
+/// The zones met so far, by index. `HOME` and `UTC` are always there.
+priv struct Zones {
+    list: Vec<Zone>,
+}
+
+priv const HOME: u64 = 0
+priv const UTC: u64 = 1
+priv const ZONEINFO: str = "/usr/share/zoneinfo"
+
+/// Loads an IANA zone. Aliases such as `US/Eastern` are symbolic links, hence `resolve`.
+priv fn load_tz(name: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    if name == "UTC" || name == "Etc/UTC" || name == "GMT" { return .Some(time.TimeZone.utc()) }
+    if !time.is_valid_zone_name(name) { return .None }
+    try {
+        let path = std.sys.Fs.resolve("$ZONEINFO/$name")?
+        if !path.starts_with("$ZONEINFO/") { return .None }
+        .Some(time.TimeZone.parse(std.sys.Fs.read(path)?)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        time.TzError { .. } => .None,
+    }
+}
+
+priv struct NoSuchZone {
+    name: str,
+}
+
+priv fn open_zones(home: str) -> Zones needs { std.sys.Fs } fails { NoSuchZone } {
+    let .Some(tz) = load_tz(home) else { fail NoSuchZone { name: home.clone() } }
+    Zones { list: [
+        Zone { name: home.clone(), rules: .Tz { tz } },
+        Zone { name: "UTC", rules: .Tz { tz: time.TimeZone.utc() } },
+    ] }
+}
+
+/// The UTC offset in force at a wall-clock time. A time that happens twice means the first one.
+priv fn offset_of_wall(z: Zones, wall: i64, zone: u64) -> i64 {
+    match z.list[zone].rules {
+        Rules.Tz { tz } => match tz.resolve_local(wall) {
+            time.LocalResolve.Unique(info) => info.offset_secs.to_i64(),
+            time.LocalResolve.Ambiguous { earlier, .. } => earlier.offset_secs.to_i64(),
+            time.LocalResolve.Gap { before, .. } => before.offset_secs.to_i64(),
+        },
+        Rules.Onsets { list } => {
+            let offset = list[0].offset
+            for o in list {
+                if o.wall <= wall { offset = o.offset }
+            }
+            offset
+        },
+    }
+}
+
+/// Seconds since 1970 in UTC. A day starts at midnight in the home zone.
+priv fn unix(z: Zones, w: When) -> i64 {
+    match w {
+        When.Day { day } => day * DAY - offset_of_wall(z, day * DAY, HOME),
+        When.Time { wall, zone } => wall - offset_of_wall(z, wall, zone),
+    }
+}
+
+priv fn home_offset(z: Zones, at: i64) -> i64 {
+    match z.list[HOME].rules {
+        Rules.Tz { tz } => tz.offset_at(at).offset_secs.to_i64(),
+        Rules.Onsets { .. } => 0,
+    }
+}
+
+/// The wall-clock time in the home zone.
+priv fn home_wall(z: Zones, w: When) -> i64 {
+    let at = unix(z, w)
+    at + home_offset(z, at)
+}
+
+/// The day it is in the home zone.
+priv fn day_of(z: Zones, w: When) -> i64 {
+    match w {
+        When.Day { day } => day,
+        When.Time { .. } => div_floor(home_wall(z, w), DAY),
+    }
+}
+
+/// `2026-12-22`, or `2026-12-22T10:00:00-05:00` in the home zone.
+priv fn iso(z: Zones, w: When) -> str {
+    match w {
+        When.Day { day } => date_text(day, "-"),
+        When.Time { .. } => {
+            let at = unix(z, w)
+            let offset = home_offset(z, at)
+            let wall = at + offset
+            let sign = if offset < 0 { "-" } else { "+" }
+            let size = if offset < 0 { 0 - offset } else { offset }
+            "${date_text(div_floor(wall, DAY), "-")}T${clock_text(wall, ":")}$sign${hour_minute(size)}"
+        },
+    }
+}
+
+/// `2026-12-22 10:00:00` or `2026-12-22`: the format the widgets' date pickers bind.
+priv fn form(z: Zones, w: When) -> str {
+    match w {
+        When.Day { day } => date_text(day, "-"),
+        When.Time { .. } => {
+            let wall = home_wall(z, w)
+            "${date_text(div_floor(wall, DAY), "-")} ${clock_text(wall, ":")}"
+        },
+    }
+}
+
+/// Sets a date property, writing the zone the way calendar programs expect it.
+priv fn set_when(mut c: Comp, name: str, z: Zones, w: When) {
+    match w {
+        When.Day { day } => set_prop(mut c, name, ";VALUE=DATE", date_text(day, "")),
+        When.Time { wall, zone } => {
+            let stamp = "${date_text(div_floor(wall, DAY), "")}T${clock_text(wall, "")}"
+            let tzid = z.list[zone].name.clone()
+            if tzid == "UTC" { set_prop(mut c, name, "", "${stamp}Z") }
+            else { set_prop(mut c, name, ";TZID=$tzid", stamp) }
+        },
+    }
+}
+
+/// `20261222`, `20261222T100000` or `20261222T100000Z`; `zone` applies to the middle form.
+priv fn parse_stamp(s: str, zone: u64) -> Option<When> {
+    let (y, m, d) = (digits(s, 0, 4) ?? 0, digits(s, 4, 2) ?? 0, digits(s, 6, 2) ?? 0)
+    if !valid_date(y, m, d) { return .None }
+    let day = day_number(y, m, d)
+    if s.len() == 8 { return .Some(When.Day { day }) }
+    if s.len() < 15 || s.byte(8) != 'T' { return .None }
+    let (h, mi, sec) = (digits(s, 9, 2) ?? 99, digits(s, 11, 2) ?? 99, digits(s, 13, 2) ?? 99)
+    if h > 23 || mi > 59 || sec > 60 { return .None }
+    let wall = day * DAY + h * 3600 + mi * 60 + sec
+    .Some(When.Time { wall, zone: if s.ends_with("Z") { UTC } else { zone } })
+}
+
+/// `-0500`, `+053000`.
+priv fn parse_offset(s: str) -> Option<i64> {
+    if s.len() < 5 { return .None }
+    let .Some(h) = digits(s, 1, 2) else { return .None }
+    let .Some(m) = digits(s, 3, 2) else { return .None }
+    let size = h * 3600 + m * 60 + (digits(s, 5, 2) ?? 0)
+    .Some(if s.starts_with("-") { 0 - size } else { size })
+}
+
+/// The offset changes a VTIMEZONE describes, up to `until` (a wall-clock time).
+priv fn onsets(tz: Comp, until: i64) -> Vec<Onset> {
+    let out: Vec<Onset> = []
+    for part in tz.kids {
+        let .Some(offset) = parse_offset((text(part, "TZOFFSETTO") ?? "").trim()) else { continue }
+        let .Some(When.Time { wall, .. }) = parse_stamp((text(part, "DTSTART") ?? "").trim(), UTC) else { continue }
+        out.push(Onset { wall, offset })
+        for p in part.props {
+            if p.name == "RRULE" {
+                if parse_rule(p.value) is .Some(rule) {
+                    for at in rule_walls(rule, wall, wall, until, .None) { out.push(Onset { wall: at, offset }) }
+                }
+            } else if p.name == "RDATE" {
+                for one in p.value.split(",") {
+                    if parse_stamp(one, UTC) is .Some(When.Time { wall: at, .. }) { out.push(Onset { wall: at, offset }) }
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => a.wall.cmp(b.wall) }
+    out
+}
+
+/// Finds the zone `tzid` names: an IANA name, one with a vendor prefix such as
+/// `/mozilla.org/20050126_1/Europe/Berlin`, or the VTIMEZONE of that name in `root`.
+priv fn zone_index(mut z: Zones, tzid: str, root: Comp) -> u64 needs { std.sys.Fs } {
+    for i in 0..z.list.len() {
+        if z.list[i].name == tzid { return i }
+    }
+    let found: Option<Rules> = .None
+    let parts = tzid.split("/")
+    for from in 0..parts.len() {
+        if load_tz(std.text.join(parts.slice(from, parts.len()), "/")) is .Some(tz) {
+            found = .Some(Rules.Tz { tz: tz.clone() })
+            break
+        }
+    }
+    if found is .None {
+        for k in root.kids {
+            if k.name == "VTIMEZONE" && (text(k, "TZID") ?? "") == tzid {
+                let list = onsets(k, day_number(2100, 1, 1) * DAY)
+                if list.len() > 0 { found = .Some(Rules.Onsets { list }) }
+            }
+        }
+    }
+    // Nothing describes the zone: read it as local time, as for a time without any zone.
+    let .Some(rules) = found else { return HOME }
+    z.list.push(Zone { name: tzid.clone(), rules: rules.clone() })
+    z.list.len() - 1
+}
+
+/// The date or time a property holds; `root` supplies VTIMEZONEs.
+priv fn read_when(mut z: Zones, p: Prop, root: Comp) -> Option<When> needs { std.sys.Fs } {
+    let zone = match prop_param(p, "TZID") {
+        .Some(tzid) => zone_index(mut z, tzid, root),
+        .None => HOME,
+    }
+    parse_stamp(p.value.trim(), zone)
+}
+
+/// The date property `name` of `c`.
+priv fn when_of(mut z: Zones, c: Comp, name: str, root: Comp) -> Option<When> needs { std.sys.Fs } {
+    let .Some(p) = prop(c, name) else { return .None }
+    read_when(mut z, p, root)
+}
+
+/// `P1DT2H`, `-PT15M`, `P2W`, in seconds.
+priv fn parse_duration(s: str) -> Option<i64> {
+    let total: i64 = 0
+    let n: i64 = 0
+    let seen = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_digit(c) {
+            n = n * 10 + (c - '0').to_i64()
+            if n > 100_000_000 { return .None }
+            continue
+        }
+        let unit: i64 = match c {
+            'W' => 7 * DAY,
+            'D' => DAY,
+            'H' => 3600,
+            'M' => 60,
+            'S' => 1,
+            'P' | 'T' | '+' | '-' => 0,
+            _ => return .None,
+        }
+        if unit > 0 { seen = true }
+        total += n * unit
+        n = 0
+    }
+    if !seen { return .None }
+    .Some(if s.starts_with("-") { 0 - total } else { total })
+}
+
+/// `w` moved by `secs` on its own clock.
+priv fn shift(w: When, secs: i64) -> When {
+    match w {
+        When.Day { day } => if secs % DAY == 0 { When.Day { day: day + secs / DAY } } else { When.Time { wall: day * DAY + secs, zone: HOME } },
+        When.Time { wall, zone } => When.Time { wall: wall + secs, zone },
+    }
+}
+
+/// Seconds from `a` to `b`, on their common clock if they have one.
+priv fn between(z: Zones, a: When, b: When) -> i64 {
+    match (a, b) {
+        (When.Day { day: from }, When.Day { day: to }) => (to - from) * DAY,
+        (When.Time { wall: from, zone: za }, When.Time { wall: to, zone: zb }) if za == zb => to - from,
+        _ => unix(z, b) - unix(z, a),
+    }
+}
+
+priv struct BadDate {
+    text: str,
+}
+
+/// User input: `YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS]` or ISO 8601 with or without an offset.
+/// Without one it is in the home zone; with one it is stored in UTC.
+priv fn parse_when(input: str, all_day: bool) -> When fails { BadDate } {
+    let s = input.trim()
+    let bad = BadDate { text: s.clone() }
+    let (y, m, d) = (digits(s, 0, 4) ?? 0, digits(s, 5, 2) ?? 0, digits(s, 8, 2) ?? 0)
+    if s.len() < 10 || s.byte(4) != '-' || s.byte(7) != '-' || !valid_date(y, m, d) { fail bad }
+    let day = day_number(y, m, d)
+    if all_day || s.len() == 10 { return When.Day { day } }
+    if !(s.byte(10) == 'T' || s.byte(10) == ' ') || s.len() < 16 || s.byte(13) != ':' { fail bad }
+    let (h, mi) = (digits(s, 11, 2) ?? 99, digits(s, 14, 2) ?? 99)
+    let at: u64 = 16
+    let sec: i64 = 0
+    if s.len() > at && s.byte(at) == ':' {
+        sec = digits(s, 17, 2) ?? 99
+        at = 19
+        if s.len() > at && s.byte(at) == '.' {
+            at += 1
+            while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+        }
+    }
+    if h > 23 || mi > 59 || sec > 59 { fail bad }
+    let wall = day * DAY + h * 3600 + mi * 60 + sec
+    let rest = s[at..s.len()].clone()
+    if rest.len() == 0 { return When.Time { wall, zone: HOME } }
+    if rest == "Z" || rest == "z" { return When.Time { wall, zone: UTC } }
+    if !(rest.starts_with("+") || rest.starts_with("-")) { fail bad }
+    let .Some(offset) = parse_offset(rest.replace(":", "")) else { fail bad }
+    When.Time { wall: wall - offset, zone: UTC }
+}

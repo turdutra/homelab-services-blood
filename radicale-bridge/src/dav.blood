@@ -1,0 +1,230 @@
+/// A small CalDAV and CardDAV client: just the requests the bridge needs.
+namespace radicale_bridge
+
+/// How the bridge reaches Radicale.
+priv struct Account {
+    url: http.Url,
+    username: str,
+    password: str,
+}
+
+/// A request Radicale refused or did not answer.
+priv struct DavError {
+    message: str,
+}
+
+priv struct DavReply {
+    status: u16,
+    body: str,
+}
+
+/// An XML element. Namespaces are dropped: local names are unique among those used here.
+priv struct Node {
+    name: str,
+    /// The `name` attribute, as in `<C:comp name="VEVENT"/>`.
+    label: str = "",
+    text: str = "",
+    kids: Vec<Node> = [],
+}
+
+priv struct Collection {
+    href: str,
+    id: str,
+    name: str,
+    /// `VEVENT`, `VTODO`; both when the server does not say.
+    kinds: Vec<str>,
+    is_calendar: bool,
+    is_address_book: bool,
+}
+
+/// A stored calendar object.
+priv struct Item {
+    href: str,
+    etag: str,
+    data: str,
+}
+
+priv const TIMEOUT_NS: u64 = 30_000_000_000
+priv const MAX_REPLY: u64 = 67_108_864
+
+priv fn send(a: Account, method: str, href: str, headers: str, body: str) -> DavReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { DavError }
+{
+    let deadline = std.sys.Clock.now() + TIMEOUT_NS
+    let socket = service.connect(a.url, service.Trust {}, deadline) catch {
+        service.NetError { message } => fail DavError { message },
+    }
+    defer socket.close()
+    let port = if a.url.port == 80 || a.url.port == 443 { "" } else { ":${a.url.port}" }
+    let login = std.enc.base64_str("${a.username}:${a.password}", std.enc.Base64.Standard)
+    let request = "$method $href HTTP/1.1\r\nHost: ${a.url.host}$port\r\nAuthorization: Basic $login\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body"
+    let raw = std.bytes.Bytes.new()
+    try {
+        socket.write_all(request, deadline)?
+        socket.flush(deadline)?
+        while raw.len() < MAX_REPLY && socket.read(mut raw, 65_536, deadline)? > 0 {}
+    } catch {
+        std.sys.IoError { kind, .. } => fail DavError { message: "$method $href: $kind" },
+        _ => fail DavError { message: "$method $href: the TLS connection broke" },
+    }
+    // Radicale sends "204 No Content" with a Content-Length, which the strict parser refuses.
+    if raw.len() > 12 && std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n") < raw.len() {
+        if std.text.from_utf8_lossy(raw.view_of()[8..13]) == " 204 " { return DavReply { status: 204, body: "" } }
+    }
+    let reply = http.parse_reply_bounded(raw, false, MAX_REPLY) catch {
+        _ => fail DavError { message: "$method $href: Radicale's reply was cut off or is not HTTP" },
+    }
+    DavReply { status: reply.status, body: std.text.from_utf8_lossy(reply.body) }
+}
+
+/// Like `send`, but anything except a 2xx status fails.
+priv fn ask(a: Account, method: str, href: str, headers: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { DavError }
+{
+    let r = send(a, method, href, headers, body)?
+    if r.status == 401 { fail DavError { message: "Radicale rejected the user name or password" } }
+    if r.status / 100 != 2 { fail DavError { message: "$method $href: Radicale answered ${r.status}" } }
+    r.body
+}
+
+priv fn parse_xml(text: str) -> Node fails { DavError } {
+    let s = xml.Scanner.new()
+    s.push(text)
+    s.finish()
+    let open: Vec<Node> = [Node { name: "" }]
+    loop {
+        let step = s.next() catch { _ => fail DavError { message: "Radicale sent invalid XML" } }
+        let xml.Step.Token(t) = step else { break }
+        let top = open.len() - 1
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let node = Node { name: std.text.from_utf8_lossy(t.local(s.buffer())) }
+                if t.attr(s.buffer(), "name") is .Some(attr) { node.label = attr.value(s.buffer()) }
+                if t.kind is .EmptyTag { open[top].kids.push(node) } else { open.push(node) }
+            },
+            .EndTag => {
+                if top == 0 { fail DavError { message: "Radicale sent invalid XML" } }
+                if open.try_pop() is .Some(done) { open[top - 1].kids.push(done) }
+            },
+            .Text => open[top].text.push(xml.decode(t.content(s.buffer()))),
+            .Cdata => open[top].text.push(std.text.from_utf8_lossy(t.content(s.buffer()))),
+            _ => {},
+        }
+    }
+    if open.len() != 1 { fail DavError { message: "Radicale's reply was cut off" } }
+    open[0].clone()
+}
+
+/// The first element called `name` below `n`.
+priv fn find(n: Node, name: str) -> Option<Node> {
+    for k in n.kids {
+        if k.name == name { return .Some(k.clone()) }
+        if find(k, name) is .Some(hit) { return .Some(hit) }
+    }
+    .None
+}
+
+priv fn text_at(n: Node, name: str) -> str {
+    match find(n, name) {
+        .Some(hit) => hit.text.trim(),
+        .None => "",
+    }
+}
+
+/// The path of an href, which may be a whole URL.
+priv fn path_of(a: Account, href: str) -> str {
+    let u = http.resolve_location(a.url, href) catch { _ => return href.clone() }
+    u.target.clone()
+}
+
+/// The text of `<name><href>..</href></name>`, as a path.
+priv fn linked(a: Account, root: Node, name: str) -> Option<str> {
+    let .Some(holder) = find(root, name) else { return .None }
+    let href = text_at(holder, "href")
+    if href.len() == 0 { .None } else { .Some(path_of(a, href)) }
+}
+
+priv const XML_HEADERS: str = "Content-Type: application/xml; charset=utf-8\r\n"
+
+priv fn propfind(a: Account, href: str, depth: u64, props: str) -> Node
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { DavError }
+{
+    let body = "<?xml version=\"1.0\"?><propfind xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><prop>$props</prop></propfind>"
+    parse_xml(ask(a, "PROPFIND", href, "${XML_HEADERS}Depth: $depth\r\n", body)?)?
+}
+
+/// The last segment of a collection's path.
+priv fn last_segment(href: str) -> str {
+    let s = if href.ends_with("/") { href[0..href.len() - 1].clone() } else { href.clone() }
+    let at = s.rfind("/") ?? s.len()
+    let raw = if at == s.len() { s } else { s[at + 1..s.len()].clone() }
+    let out = ""
+    std.url.decode_segment(raw, mut out) catch { _ => return raw }
+    out
+}
+
+/// The user's calendars and address books.
+priv fn collections(a: Account) -> Vec<Collection>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { DavError }
+{
+    let start = propfind(a, a.url.target, 0, "<current-user-principal/>")?
+    let principal = linked(a, start, "current-user-principal") ?? a.url.target.clone()
+    let home = linked(a, propfind(a, principal, 0, "<C:calendar-home-set/>")?, "calendar-home-set") ?? principal
+    let listing = propfind(a, home, 1, "<resourcetype/><displayname/><C:supported-calendar-component-set/>")?
+    let out: Vec<Collection> = []
+    let .Some(all) = find(listing, "multistatus") else { return out }
+    for r in all.kids {
+        if r.name != "response" { continue }
+        let .Some(kind) = find(r, "resourcetype") else { continue }
+        let is_calendar = find(kind, "calendar") is .Some(_)
+        let is_address_book = find(kind, "addressbook") is .Some(_)
+        if !is_calendar && !is_address_book { continue }
+        let href = path_of(a, text_at(r, "href"))
+        let kinds: Vec<str> = []
+        if find(r, "supported-calendar-component-set") is .Some(set) {
+            for c in set.kids { kinds.push(std.text.ascii_upper_str(c.label)) }
+        }
+        if kinds.len() == 0 { kinds = ["VEVENT", "VTODO"] }
+        let id = last_segment(href)
+        let name = text_at(r, "displayname")
+        if name.len() == 0 { name = id.clone() }
+        out.push(Collection { href, id, name, kinds, is_calendar, is_address_book })
+    }
+    out
+}
+
+/// Every object of `kind` in a calendar, or those touching `[from, to)`.
+priv fn items(a: Account, href: str, kind: str, window: Option<(i64, i64)>) -> Vec<Item>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { DavError }
+{
+    let range = match window {
+        .Some((from, to)) => "<C:time-range start=\"${utc_stamp(from)}\" end=\"${utc_stamp(to)}\"/>",
+        .None => "",
+    }
+    let body = "<?xml version=\"1.0\"?><C:calendar-query xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><prop><getetag/><C:calendar-data/></prop><C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"$kind\">$range</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"
+    let root = parse_xml(ask(a, "REPORT", href, "${XML_HEADERS}Depth: 1\r\n", body)?)?
+    let out: Vec<Item> = []
+    let .Some(all) = find(root, "multistatus") else { return out }
+    for r in all.kids {
+        let .Some(data) = find(r, "calendar-data") else { continue }
+        if data.text.trim().len() == 0 { continue }
+        out.push(Item { href: path_of(a, text_at(r, "href")), etag: text_at(r, "getetag"), data: data.text.clone() })
+    }
+    out
+}
+
+priv fn utc_stamp(at: i64) -> str { "${date_text(div_floor(at, DAY), "")}T${clock_text(at, "")}Z" }
+
+/// Saves an object. `guard` is a precondition header, so that a change made elsewhere meanwhile
+/// is never overwritten.
+priv fn put(a: Account, href: str, guard: str, data: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { DavError }
+{
+    let r = send(a, "PUT", href, "Content-Type: text/calendar; charset=utf-8\r\n$guard", data)?
+    if r.status == 412 { fail DavError { message: "the item was changed by another program meanwhile; try again" } }
+    if r.status / 100 != 2 { fail DavError { message: "Radicale refused to save the item (${r.status})" } }
+}
+
+priv fn if_match(etag: str) -> str {
+    if etag.len() == 0 { "" } else { "If-Match: $etag\r\n" }
+}

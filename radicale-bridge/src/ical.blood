@@ -1,0 +1,196 @@
+/// iCalendar (RFC 5545) as a tree of components and properties.
+///
+/// Properties keep their parameters and value exactly as written, so saving an edited object
+/// changes only the properties that were set.
+namespace radicale_bridge
+
+priv struct Prop {
+    /// Upper case.
+    name: str,
+    /// As written, including the leading `;`.
+    params: str = "",
+    /// Still escaped.
+    value: str,
+}
+
+priv struct Comp {
+    name: str,
+    props: Vec<Prop> = [],
+    kids: Vec<Comp> = [],
+}
+
+/// Joins folded lines and drops line endings.
+priv fn unfold(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if (line.starts_with(" ") || line.starts_with("\t")) && out.len() > 0 {
+            let last = out.len() - 1
+            out[last].push(line[1..line.len()])
+        } else {
+            out.push(line)
+        }
+    }
+    out
+}
+
+/// Splits `NAME;PARAM="a:b":value` at the first colon outside quotes.
+priv fn parse_line(line: str) -> Option<Prop> {
+    let quoted = false
+    let params_at = line.len()
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
+        if c == ';' && params_at == line.len() { params_at = i }
+        if c == ':' {
+            let name_end = std.num.min(params_at, i)
+            return .Some(Prop {
+                name: std.text.ascii_upper_str(line[0..name_end].clone()),
+                params: line[name_end..i].clone(),
+                value: line[i + 1..line.len()].clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// The value of parameter `key` (upper case), without quotes.
+priv fn prop_param(p: Prop, key: str) -> Option<str> {
+    let quoted = false
+    let from: u64 = 1
+    let i: u64 = 1
+    while i <= p.params.len() {
+        let end = i == p.params.len()
+        if !end && p.params.byte(i) == '"' { quoted = !quoted }
+        if end || (p.params.byte(i) == ';' && !quoted) {
+            let one = p.params[from..i].clone()
+            let eq = one.find("=") ?? one.len()
+            if eq < one.len() && std.text.eq_ignore_ascii_case(one[0..eq], key) {
+                return .Some(one[eq + 1..one.len()].clone().replace("\"", ""))
+            }
+            from = i + 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The root component of `text`. Lines that make no sense are skipped.
+priv fn parse_ical(text: str) -> Option<Comp> {
+    let open: Vec<Comp> = []
+    for line in unfold(text) {
+        let .Some(p) = parse_line(line) else { continue }
+        if p.name == "BEGIN" {
+            open.push(Comp { name: std.text.ascii_upper_str(p.value.trim()) })
+        } else if p.name == "END" {
+            let .Some(done) = open.try_pop() else { continue }
+            if open.len() == 0 { return .Some(done) }
+            let parent = open.len() - 1
+            open[parent].kids.push(done)
+        } else if open.len() > 0 {
+            let at = open.len() - 1
+            open[at].props.push(p)
+        }
+    }
+    .None
+}
+
+/// Appends `line`, folded so that no line is longer than 75 bytes and no character is split.
+priv fn push_folded(mut out: str, line: str) {
+    let at: u64 = 0
+    let room: u64 = 75
+    while line.len() - at > room {
+        let cut = line.floor_char_boundary(at + room)
+        out.push(line[at..cut])
+        out.push("\r\n ")
+        at = cut
+        room = 74
+    }
+    out.push(line[at..line.len()])
+    out.push("\r\n")
+}
+
+priv fn push_comp(mut out: str, c: Comp) {
+    out.push("BEGIN:${c.name}\r\n")
+    for p in c.props { push_folded(mut out, "${p.name}${p.params}:${p.value}") }
+    for k in c.kids { push_comp(mut out, k) }
+    out.push("END:${c.name}\r\n")
+}
+
+priv fn to_ical(c: Comp) -> str {
+    let out = ""
+    push_comp(mut out, c)
+    out
+}
+
+priv fn prop(c: Comp, name: str) -> Option<Prop> {
+    for p in c.props {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn has(c: Comp, name: str) -> bool { prop(c, name) is .Some(_) }
+
+priv fn drop_prop(mut c: Comp, name: str) {
+    c.props.retain { p => p.name != name }
+}
+
+/// Puts `value` in place of every `name` property.
+priv fn set_prop(mut c: Comp, name: str, params: str, value: str) {
+    drop_prop(mut c, name)
+    c.props.push(Prop { name: name.clone(), params: params.clone(), value: value.clone() })
+}
+
+priv fn unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < s.len() {
+            let next = s.byte(i + 1)
+            if next == 'n' || next == 'N' { out.push_byte('\n') } else { out.push_byte(next) }
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn escape(s: str) -> str {
+    s.replace("\r\n", "\n").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n").replace("\r", "")
+}
+
+/// The property as plain text.
+priv fn text(c: Comp, name: str) -> Option<str> {
+    let .Some(p) = prop(c, name) else { return .None }
+    .Some(unescape(p.value))
+}
+
+/// Sets a text property; empty text removes it.
+priv fn set_text(mut c: Comp, name: str, value: str) {
+    if value.len() == 0 { drop_prop(mut c, name) } else { set_prop(mut c, name, "", escape(value)) }
+}
+
+/// The components named `kind` directly inside `root`.
+priv fn kids_of(root: Comp, kind: str) -> Vec<Comp> {
+    let out: Vec<Comp> = []
+    for k in root.kids {
+        if k.name == kind { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Where the main component of a stored object is: the one that is no override of an occurrence.
+priv fn master_index(root: Comp, kind: str) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..root.kids.len() {
+        if root.kids[i].name != kind { continue }
+        if !has(root.kids[i], "RECURRENCE-ID") { return .Some(i) }
+        if first is .None { first = .Some(i) }
+    }
+    first
+}

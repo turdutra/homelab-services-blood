@@ -1,0 +1,228 @@
+/// Running jobs in the background: at most one per machine.
+namespace homelab_updater
+
+/// Settings from the environment, fixed at start.
+priv struct Settings {
+    config_file: str,
+    data_dir: str,
+    ssh_key_file: str,
+    ssh_binary: str,
+    token: str,
+    ntfy_url: str,
+    ntfy_token: str,
+    /// For the API keys `api_key_env` names.
+    env: std.sys.EnvMap,
+}
+
+/// A job for a runner to carry out.
+priv struct Request {
+    job: str,
+    target: Target,
+    action: Action,
+    item: str,
+}
+
+/// Everything a job may use outside the program.
+priv bundle Tools = { Network, std.sys.Fs, std.sys.Process, http.Client }
+
+/// Why a job was not started.
+priv struct Busy {
+    message: str,
+}
+
+priv fn hex_id(bytes: u64) -> str needs { std.sys.Random } {
+    let random: Vec<u8> = std.sys.Random.bytes(bytes) ?? []
+    std.text.to_hex(random)
+}
+
+/// Registers a job and hands it to the runners.
+priv fn start_job(state: Shared<Mutex<State>>, wake: Shared<std.sync.Semaphore>, t: Target, action: Action, item: str) -> JobJson
+    needs { std.sys.Clock, std.sys.Random } fails { Busy }
+{
+    let id = hex_id(6)
+    let started = common.iso_utc(std.sys.Clock.wall())
+    let shown: Result<JobJson, Busy> = Shared.with_mutex(state) { mut s =>
+        let running = latest_job(s, t.id)
+        if running is .Some(j) && j.state is .Running { return .Err(Busy { message: "${t.name} is busy: ${job_label(j)}" }) }
+        let job = Job { id: id.clone(), target: t.id.clone(), action, item: item.clone(), started_at: started.clone(), log: [] }
+        let json = job_json(job, false)
+        s.jobs.push(job)
+        s.pending.push(Request { job: id.clone(), target: t.clone(), action, item: item.clone() })
+        trim_jobs(mut s)
+        .Ok(json)
+    }
+    match shown {
+        .Ok(json) => {
+            wake.with { w => w.release(1) }
+            json.clone()
+        },
+        .Err(busy) => fail busy,
+    }
+}
+
+/// Carries out jobs, one after another, for as long as the program runs.
+priv fn run_jobs(settings: Settings, state: Shared<Mutex<State>>, wake: Shared<std.sync.Semaphore>) needs { Tools } {
+    while true {
+        wake.with { w => w.acquire(1) }
+        let next: Option<Request> = Shared.with_mutex(state) { mut s => if s.pending.len() > 0 { try s.pending.remove(0) } else { .None } }
+        if next is .Some(r) { run_job(settings, state, r) }
+    }
+}
+
+priv fn write_log(state: Shared<Mutex<State>>, job: str, line: str) {
+    Shared.with_mutex(state) { mut s => append_log(mut s, job, line) }
+}
+
+priv fn run_job(settings: Settings, state: Shared<Mutex<State>>, r: Request) needs { Tools } {
+    let ok = match r.action {
+        .Check => check_target(settings, state, r),
+        .Update => {
+            let done = change(settings, state, r)
+            write_log(state, r.job, "Re-checking…")
+            let _ = check_target(settings, state, r)
+            done
+        },
+        .Reboot => change(settings, state, r),
+    }
+    let finished = common.iso_utc(std.sys.Clock.wall())
+    let tail = Shared.with_mutex(state) { mut s =>
+        let text = ""
+        for j in mut s.jobs {
+            if j.id == r.job {
+                j.state = if ok { .Succeeded } else { .Failed }
+                j.finished_at = .Some(finished.clone())
+                text = std.text.join(tail_of(j), "\n")
+            }
+        }
+        text
+    }
+    if !ok && r.action != .Check {
+        let message = if tail.len() > 0 { tail } else { "see the dashboard" }
+        notify(settings, "${r.target.name}: ${action_name(r.action)} failed", message, "high")
+    }
+}
+
+/// Updates or reboots the machine. Whether that worked; problems go to the job's log.
+priv fn change(settings: Settings, state: Shared<Mutex<State>>, r: Request) -> bool needs { Tools } {
+    try {
+        if r.target.kind == "ssh" {
+            if r.action is .Update { ssh_stream(settings, r.target, "update", 180) { line => write_log(state, r.job, line) }? }
+            else { ssh_stream(settings, r.target, "reboot", 2) { line => write_log(state, r.job, line) }? }
+        } else if r.target.kind == "truenas" && r.action is .Update {
+            truenas_update(settings, r.target, r.item) { line => write_log(state, r.job, line) }?
+        } else {
+            fail unknown_kind(r.target)
+        }
+    } catch {
+        DriverError { message } => {
+            write_log(state, r.job, "error: $message")
+            false
+        },
+    }
+}
+
+priv fn unknown_kind(t: Target) -> DriverError {
+    DriverError { message: "unknown target type '${t.kind}' (expected 'truenas' or 'ssh')" }
+}
+
+priv fn look(settings: Settings, t: Target) -> Finding needs { Tools } fails { DriverError } {
+    match t.kind {
+        "ssh" => ssh_check(settings, t)?,
+        "truenas" => truenas_check(settings, t)?,
+        _ => fail unknown_kind(t),
+    }
+}
+
+/// Checks the machine and records the result, announcing updates not seen before.
+priv fn check_target(settings: Settings, state: Shared<Mutex<State>>, r: Request) -> bool needs { Tools } {
+    let found = try look(settings, r.target)
+    let now = common.iso_utc(std.sys.Clock.wall())
+    let previous = Shared.with_mutex(state) { mut s => s.results.get_cloned(r.target.id) ?? Checked {} }
+    // After a failed check the last known updates stay listed.
+    let record = previous.clone()
+    record.checked_at = .Some(now)
+    let ok = false
+    match found {
+        .Ok(f) => {
+            ok = true
+            record.kind = .Some(f.kind.clone())
+            record.os = f.os.clone()
+            record.items = f.items.clone()
+            record.reboot_required = f.reboot_required
+            record.error = ""
+            write_log(state, r.job, "${f.items.len()} update(s) available${if f.reboot_required { ", reboot required" } else { "" }}")
+        },
+        .Err(e) => {
+            record.error = e.message.clone()
+            write_log(state, r.job, "error: ${e.message}")
+        },
+    }
+    // Saved under the lock, so that two finishing jobs cannot store their states out of order.
+    Shared.with_mutex(state) { mut s =>
+        s.results.insert(r.target.id.clone(), record.clone())
+        save_results(settings, s.results)
+    }
+    if ok {
+        let new: Vec<Update> = []
+        for u in record.items {
+            if !previous.items.any({ old => old.name == u.name }) { new.push(u.clone()) }
+        }
+        if new.len() > 0 {
+            let listed = preview(new, 8) { extra => " and $extra more" }
+            notify(settings, "${r.target.name}: ${record.items.len()} update(s)", "New: $listed", "default")
+        }
+    }
+    ok
+}
+
+/// Best effort: without a writable data folder the results are only kept in memory.
+priv fn save_results(settings: Settings, results: Map<str, Checked>) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(settings.data_dir)
+    let _ = try std.sys.Fs.write_atomic("${settings.data_dir}/state.json", std.json.encode(results))
+}
+
+priv fn load_results(settings: Settings) -> Map<str, Checked> needs { std.sys.Fs } {
+    try { std.json.decode<Map<str, Checked>>(std.sys.Fs.read_text("${settings.data_dir}/state.json")?)? } catch { _ => Map.new() }
+}
+
+/// A header value: text beyond ASCII is encoded as RFC 2047 says, which ntfy understands.
+priv fn header_text(s: str) -> str {
+    for i in 0..s.len() {
+        if s.byte(i) > 126 || s.byte(i) < 32 { return "=?UTF-8?B?${std.enc.base64_str(s, std.enc.Base64.Standard)}?=" }
+    }
+    s.clone()
+}
+
+priv fn ntfy_request(settings: Settings, title: str, message: str, priority: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.post(settings.ntfy_url)
+        .with_text_body(message)
+        .with_header("Title", header_text(title))?
+        .with_header("Priority", priority)?
+        .with_header("Tags", "package")?
+        .with_timeout(http.ClientTimeout { total_ms: 10_000 })
+    if settings.ntfy_token.len() > 0 { req = req.with_bearer(settings.ntfy_token)? }
+    req
+}
+
+/// Sends a notification if ntfy is configured. Best effort.
+priv fn notify(settings: Settings, title: str, message: str, priority: str) needs { http.Client } {
+    if settings.ntfy_url.len() == 0 { return }
+    let req = ntfy_request(settings, title, message, priority) catch { _ => return }
+    let _ = try http.Client.execute(req)
+}
+
+/// Checks every machine now and then.
+priv fn schedule(state: Shared<Mutex<State>>, wake: Shared<std.sync.Semaphore>, first_delay: u64)
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let wait = first_delay
+    while true {
+        std.time.sleep(std.time.seconds(wait.to_i64()))
+        let config = Shared.with_mutex(state) { mut s => s.config.clone() }
+        for t in config.targets {
+            // A busy machine is checked in the next round.
+            let _ = try start_job(state, wake, t, .Check, "")
+        }
+        wait = config.interval_seconds
+    }
+}

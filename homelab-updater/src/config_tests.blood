@@ -1,0 +1,42 @@
+namespace homelab_updater
+
+priv fn refusal(yml: str) -> str {
+    let _ = parse_config(yml) catch { BadConfig { message } => return message }
+    ""
+}
+
+test "intervals" {
+    assert parse_interval("6h")? == 21_600
+    assert parse_interval(" 30 m ")? == 1_800
+    assert parse_interval("1d")? == 86_400
+    assert parse_interval("10")? == 300
+    assert refusal("check_interval: soon").contains("soon")
+}
+
+test "defaults" {
+    let c = parse_config("targets:\n  - {id: a, type: ssh, host: h}\n  - {id: b, type: truenas, url: 'https://x', allow_reboot: yes}\n")?
+    assert c.targets[0].name == "a" && c.targets[0].user == "homelab-updater" && c.targets[0].port == "22"
+    assert c.targets[0].allow_update && c.targets[0].allow_reboot
+    assert !c.targets[1].allow_reboot && c.targets[1].verify_tls
+    assert parse_config("")?.targets.len() == 0
+    assert parse_config("targets:\n")?.targets.len() == 0
+}
+
+test "mistakes are named" {
+    assert refusal("targets:\n  - {id: 'a b', type: ssh}").contains("a b")
+    assert refusal("targets:\n  - {id: a, type: ssh}\n  - {id: a, type: ssh}").contains("duplicate")
+    assert refusal("targets:\n  - {id: a, type: truenas, password: x}").contains("do not put 'password'")
+    assert refusal("targets: 5").contains("list")
+    assert refusal("targets: [").contains("line")
+}
+
+test "output lines end at newlines and carriage returns" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("one\r\ntwo\rthree\nfo")
+    let got: Vec<str> = []
+    each_line(mut b, false) { l => got.push(l.clone()) }
+    assert std.text.join(got, "|") == "one|two|three"
+    assert b.to_str()? == "fo"
+    each_line(mut b, true) { l => got.push(l.clone()) }
+    assert std.text.join(got, "|") == "one|two|three|fo"
+}

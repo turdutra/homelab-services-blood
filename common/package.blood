@@ -1,0 +1,5 @@
+/// Helpers that touch nothing outside the program.
+Package {
+    name: "common"
+    src: "src"
+}

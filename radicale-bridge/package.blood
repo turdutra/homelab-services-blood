@@ -1,0 +1,12 @@
+Package {
+    name: "radicale_bridge"
+    version: "0.1.0"
+    src: "src"
+    entry: "radicale_bridge.main"
+    deps: [
+        Dep { name: "service", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "xml", source: .Blood, caps: [] }
+    ]
+}

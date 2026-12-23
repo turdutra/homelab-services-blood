@@ -1,0 +1,109 @@
+/// One synchronization pass: choose the matching assets, then add and remove.
+namespace face_to_album
+
+/// Whether everyone in `a` is also in `b`.
+priv fn all_in(a: Vec<str>, b: Vec<str>) -> bool {
+    for x in a {
+        if !b.contains(x) { return false }
+    }
+    true
+}
+
+/// Asset id -> everyone recognized in it, for assets matching the `--face` options.
+priv fn candidates(o: Options, created_after: Option<str>) -> Map<str, Vec<str>>
+    needs { http.Client, std.sys.Stdio } fails { ApiError }
+{
+    let people_of: Map<str, Vec<str>> = Map.new()
+    if o.require_all_faces {
+        // Immich answers several people in one search with the assets that show all of them.
+        for a in assets_of(o, o.faces, created_after)? { people_of.insert(a.id.clone(), a.people.clone()) }
+    } else {
+        for face in o.faces {
+            for a in assets_of(o, [face.clone()], created_after)? { people_of.insert(a.id.clone(), a.people.clone()) }
+        }
+    }
+    trace(o, "${people_of.len()} candidate asset(s)")
+    people_of
+}
+
+/// The ids that pass `--no-other-faces`.
+priv fn without_others(o: Options, people_of: Map<str, Vec<str>>) -> Set<str> {
+    let kept: Set<str> = []
+    people_of.for_each { id, people =>
+        if all_in(people, o.faces) && (!o.require_all_faces || all_in(o.faces, people)) {
+            let _ = kept.insert(id.clone())
+        }
+    }
+    kept
+}
+
+/// Runs `each` on consecutive slices of at most `CHUNK` ids.
+priv fn in_chunks(ids: Vec<str>, each: Vec<str> -> () fails E) fails E {
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = std.num.min(at + CHUNK, ids.len())
+        each(ids.slice(at, end))?
+        at = end
+    }
+}
+
+priv fn remove_others(o: Options, wanted: Set<str>) needs { http.Client, std.sys.Stdio } fails { ApiError } {
+    let extra: Vec<str> = []
+    for a in album_assets(o)? {
+        if !wanted.contains(a.id) { extra.push(a.id.clone()) }
+    }
+    say("Total assets to remove: ${extra.len()}")
+    in_chunks(extra) { ids => change_album(o, .Delete, ids, "Failed to remove assets from album")? }?
+    if extra.len() > 0 { say("Removed ${extra.len()} non-matching asset(s) from album") }
+}
+
+priv fn sync(o: Options)
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ApiError, std.sys.IoError }
+{
+    // Taken before the search: an asset uploaded while this runs is found by the next run.
+    let started = common.iso_utc(std.sys.Clock.wall())
+    let hash = config_hash(o)
+    let state = load_state(o.state_file)?
+    let saved = state.get_cloned(o.album) ?? AlbumState {}
+    let same_config = (saved.config_hash.clone() ?? "") == hash
+
+    let created_after: Option<str> = .None
+    if o.full_scan {
+        say("Full scan mode (--full-scan flag set)")
+    } else if o.remove_non_matching {
+        say("Full scan mode (--remove-non-matching requires full comparison)")
+    } else if same_config && saved.last_run_at is .Some(_) {
+        created_after = saved.last_run_at.clone()
+        say("Incremental mode: fetching assets created after ${created_after.clone() ?? ""}")
+    } else {
+        say("Full scan mode (first run or config changed)")
+    }
+
+    let people_of = candidates(o, created_after)?
+    let wanted: Set<str> = []
+    if o.no_other_faces {
+        wanted = without_others(o, people_of)
+        say("After enforcing --no-other-faces: ${wanted.len()} asset(s) remain (checked ${people_of.len()})")
+    } else {
+        for id in people_of.keys_view() { let _ = wanted.insert(id.clone()) }
+    }
+
+    if o.skip_faces.len() > 0 {
+        let before = wanted.len()
+        for face in o.skip_faces {
+            for a in assets_of(o, [face.clone()], created_after)? { let _ = wanted.shift_remove(a.id) }
+        }
+        say("Excluded ${before - wanted.len()} asset(s) belonging to skipped face(s)")
+    }
+
+    say("Total unique assets to add: ${wanted.len()}")
+    in_chunks(wanted.items()) { ids =>
+        change_album(o, .Put, ids, "Error adding assets to album")?
+        say("Added ${ids.len()} asset(s) to the album")
+    }?
+    if o.remove_non_matching { remove_others(o, wanted)? }
+
+    // Only reached when every step worked, so a failed run is repeated in full.
+    state.insert(o.album.clone(), AlbumState { config_hash: .Some(hash), last_run_at: .Some(started) })
+    save_state(o.state_file, state)?
+}

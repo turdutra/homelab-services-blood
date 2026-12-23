@@ -1,0 +1,249 @@
+/// TrueNAS apps, over the JSON-RPC 2.0 WebSocket API of TrueNAS 25.04 and later. Each app can be
+/// updated on its own.
+namespace homelab_updater
+
+priv const SECOND_NS: u64 = 1_000_000_000
+priv const MAX_MESSAGE: u64 = 16_777_216
+
+/// An authenticated connection.
+priv struct Session {
+    ws: http.WsConn,
+    next_id: u64 = 0,
+}
+
+/// Everything the TrueNAS driver uses outside the program.
+priv bundle Network = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+
+/// The key comes from `api_key_file` (preferred: one file per TrueNAS, outside the environment) or
+/// the environment variable `api_key_env` names.
+priv fn read_key(s: Settings, t: Target) -> str needs { std.sys.Fs } fails { DriverError } {
+    if t.api_key_file.len() == 0 {
+        let key = s.env.get(t.api_key_env) ?? ""
+        if key.len() == 0 { fail DriverError { message: "no API key: set api_key_file, or the environment variable ${t.api_key_env}" } }
+        return key
+    }
+    let text = std.sys.Fs.read_text(t.api_key_file) catch {
+        std.sys.IoError { kind, .. } => fail DriverError { message: "cannot read api_key_file ${t.api_key_file}: $kind (it must be readable by the apps user, uid 568)" },
+        std.Malformed { .. } => fail DriverError { message: "api_key_file ${t.api_key_file} is not text" },
+    }
+    if text.trim().len() == 0 { fail DriverError { message: "api_key_file ${t.api_key_file} is empty" } }
+    text.trim()
+}
+
+priv fn trust_for(t: Target) -> service.Trust needs { std.sys.Fs } fails { DriverError } {
+    if !t.verify_tls {
+        fail DriverError { message: "'verify_tls: false' is not supported: save the server's certificate and set tls_ca_file (see the README)" }
+    }
+    let trust = service.Trust {}
+    if t.tls_server_name.len() > 0 { trust.server_name = .Some(t.tls_server_name.clone()) }
+    if t.tls_ca_file.len() > 0 {
+        let pem = std.sys.Fs.read(t.tls_ca_file) catch { e => fail DriverError { message: "cannot read tls_ca_file ${t.tls_ca_file}: ${e.kind}" } }
+        let roots = tls.TrustStore.from_pem(pem) catch { _ => fail DriverError { message: "tls_ca_file ${t.tls_ca_file} is not a PEM certificate" } }
+        if roots.len() == 0 { fail DriverError { message: "tls_ca_file ${t.tls_ca_file} holds no usable certificate" } }
+        trust.roots = .Some(roots)
+    }
+    trust
+}
+
+priv fn upgrade(url: http.Url, trust: service.Trust) -> http.WsConn needs { Network } fails { DriverError } {
+    let deadline = std.sys.Clock.now() + 15 * SECOND_NS
+    let random = std.sys.Random.bytes(16) catch { _ => fail DriverError { message: "no randomness available" } }
+    let nonce: [u8; 16] = [0; 16]
+    for i in 0..16 { nonce[i] = random[i] }
+    let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE }
+    let host = if url.port == 443 { url.host.clone() } else { "${url.host}:${url.port}" }
+    let client = http.WsClient.connect(host, url.target, nonce, [], .None, limits) catch {
+        _ => fail DriverError { message: "cannot connect to TrueNAS: invalid url" },
+    }
+    let socket = service.connect(url, trust, deadline) catch {
+        service.NetError { message } => fail DriverError { message: "cannot connect to TrueNAS: $message" },
+    }
+    http.WsConn.from_socket(move socket, move client, deadline) catch {
+        e => fail DriverError { message: "cannot connect to TrueNAS: $e" },
+    }
+}
+
+/// Connects and logs in.
+priv fn open_session(s: Settings, t: Target) -> Session needs { Network, std.sys.Fs } fails { DriverError } {
+    if !t.url.starts_with("https://") {
+        // TrueNAS revokes API keys that are sent over plain HTTP.
+        fail DriverError { message: "TrueNAS url must use https://" }
+    }
+    let key = read_key(s, t)?
+    let trust = trust_for(t)?
+    let base = t.url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let url = http.parse_url("$base/api/current") catch { _ => fail DriverError { message: "invalid TrueNAS url ${t.url}" } }
+    // Nothing has happened before the login, and TrueNAS briefly refuses connections while its
+    // middleware restarts, so the connection is worth retrying.
+    let attempt: u64 = 0
+    loop {
+        match move (try upgrade(url, trust)) {
+            .Ok(ws) => return login(move ws, key)?,
+            .Err(e) => if attempt == 2 { fail e },
+        }
+        std.time.sleep(std.time.seconds((1 + attempt * 2).to_i64()))
+        attempt += 1
+    }
+}
+
+priv fn login(move ws: http.WsConn, key: str) -> Session needs { Network } fails { DriverError } {
+    let session = Session { ws: move ws }
+    let reply = try call(mut session, "auth.login_with_api_key", "[${std.json.encode(key)}]")
+    match reply {
+        .Ok(v) => {
+            if v.as_bool() ?? false { return session }
+            hang_up(move session)
+            fail DriverError { message: "TrueNAS rejected the API key" }
+        },
+        .Err(e) => {
+            hang_up(move session)
+            fail e
+        },
+    }
+}
+
+priv fn hang_up(move s: Session) needs { Network } {
+    s.ws.close(http.WsClose.normal(), 1_000)
+}
+
+/// Calls `method` with `params`, a JSON array, and waits up to a minute for its result.
+priv fn call(mut s: Session, method: str, params: str) -> std.json.Value needs { Network } fails { DriverError } {
+    s.next_id += 1
+    let id = s.next_id
+    let deadline = std.sys.Clock.now() + 60 * SECOND_NS
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+    s.ws.send_text(request, deadline) catch { e => fail DriverError { message: "$method: $e" } }
+    loop {
+        if std.sys.Clock.now() >= deadline { fail DriverError { message: "$method timed out" } }
+        let event = s.ws.next_event(deadline) catch { e => fail DriverError { message: "$method: $e" } }
+        let text = match event {
+            .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => t,
+            .Some(http.WsEvent.Closed(_)) | .None => fail DriverError { message: "$method: TrueNAS closed the connection" },
+            _ => continue,
+        }
+        let msg = std.json.Value.parse(text) catch { _ => fail DriverError { message: "$method: TrueNAS sent invalid JSON" } }
+        // Notifications arrive in between and carry no id, or another one.
+        let .Some(got) = msg.get_view("id") else { continue }
+        if (got.as_u64() ?? 0) != id { continue }
+        if msg.get_view("error") is .Some(e) { fail DriverError { message: "$method: ${rpc_reason(e)}" } }
+        return msg.get("result") ?? std.json.Value.Null
+    }
+}
+
+priv fn rpc_reason(e: std.json.Value) -> str {
+    if e.get_view("data") is .Some(data) && text_in(data, "reason") is .Some(reason) { return reason }
+    text_in(e, "message") ?? e.encode()
+}
+
+priv fn is_true(v: std.json.Value, key: str) -> bool {
+    let .Some(field) = v.get_view(key) else { return false }
+    field.as_bool() ?? false
+}
+
+/// The apps with something to install.
+priv fn pending_updates(mut s: Session) -> Vec<Update> needs { Network } fails { DriverError } {
+    let apps = call(mut s, "app.query", "[[], {}]")?
+    let out: Vec<Update> = []
+    for i in 0..apps.len() {
+        let .Some(app) = apps.at_view(i) else { break }
+        let name = text_in(app, "name") ?? text_in(app, "id") ?? ""
+        let current = text_in(app, "human_version") ?? text_in(app, "version") ?? ""
+        if is_true(app, "upgrade_available") {
+            let available = "newer version"
+            // The version is nice to have; the update itself works without it.
+            let summary: Option<std.json.Value> = try call(mut s, "app.upgrade_summary", "[${std.json.encode(name)}, {}]")
+            if summary is .Some(v) { available = text_in(v, "upgrade_human_version") ?? text_in(v, "latest_human_version") ?? available }
+            out.push(Update { name, current, available, kind: .Some("upgrade") })
+        } else if is_true(app, "image_updates_available") {
+            out.push(Update { name, current, available: "newer image", kind: .Some("images") })
+        }
+    }
+    out
+}
+
+priv fn inspect(mut s: Session) -> Finding needs { Network } fails { DriverError } {
+    let items = pending_updates(mut s)?
+    let version: Option<std.json.Value> = try call(mut s, "system.version", "[]")
+    let os = ""
+    if version is .Some(v) { os = v.as_str() ?? "" }
+    Finding { kind: "truenas", os, items }
+}
+
+priv fn truenas_check(s: Settings, t: Target) -> Finding needs { Network, std.sys.Fs } fails { DriverError } {
+    let session = open_session(s, t)?
+    let found = try inspect(mut session)
+    hang_up(move session)
+    found?
+}
+
+/// `40% Pulling`, right-aligned.
+priv fn progress_line(job: std.json.Value) -> str {
+    let percent: i64 = 0
+    let what = text_in(job, "state") ?? ""
+    if job.get_view("progress") is .Some(p) {
+        if p.get_view("percent") is .Some(n) { percent = (n.as_f64() ?? 0.0).to_i64() }
+        what = text_in(p, "description") ?? what
+    }
+    let out = ""
+    std.text.push_pad_start(mut out, "$percent", 3, std.text.Char(' '))
+    out.push("% $what")
+    out
+}
+
+/// Follows a TrueNAS job to its end, for up to an hour.
+priv fn follow(mut s: Session, id: str, log: str -> ()) -> bool needs { Network } fails { DriverError } {
+    let deadline = std.sys.Clock.now() + 60 * MINUTE_NS
+    let last = ""
+    while std.sys.Clock.now() < deadline {
+        let jobs = call(mut s, "core.get_jobs", "[[[\"id\", \"=\", $id]]]")?
+        let .Some(job) = jobs.at_view(0) else { fail DriverError { message: "job $id disappeared" } }
+        let line = progress_line(job)
+        if line != last {
+            log(line)
+            last = line
+        }
+        let state = text_in(job, "state") ?? ""
+        if state == "SUCCESS" { return true }
+        if state == "FAILED" || state == "ABORTED" {
+            log("Job ${std.text.ascii_lower_str(state)}: ${text_in(job, "error") ?? ""}".trim())
+            return false
+        }
+        std.time.sleep(std.time.seconds(2))
+    }
+    log("Timed out waiting for TrueNAS")
+    false
+}
+
+priv fn install(mut s: Session, item: str, log: str -> ()) -> bool needs { Network } fails { DriverError } {
+    let todo: Vec<Update> = []
+    for u in pending_updates(mut s)? {
+        if item.len() == 0 || u.name == item { todo.push(u.clone()) }
+    }
+    if item.len() > 0 && todo.len() == 0 {
+        log("$item: no update available")
+        return false
+    }
+    let ok = true
+    for u in todo {
+        let name = std.json.encode(u.name)
+        let job = if (u.kind.clone() ?? "") == "upgrade" {
+            log("Upgrading ${u.name} ${u.current} -> ${u.available}")
+            call(mut s, "app.upgrade", "[$name, {}]")?
+        } else {
+            log("Pulling new images for ${u.name} and redeploying")
+            call(mut s, "app.pull_images", "[$name, {\"redeploy\": true}]")?
+        }
+        if !follow(mut s, job.encode(), log)? { ok = false }
+    }
+    ok
+}
+
+priv fn truenas_update(s: Settings, t: Target, item: str, log: str -> ()) -> bool
+    needs { Network, std.sys.Fs } fails { DriverError }
+{
+    let session = open_session(s, t)?
+    let done = try install(mut session, item, log)
+    hang_up(move session)
+    done?
+}

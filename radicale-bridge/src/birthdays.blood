@@ -1,0 +1,97 @@
+/// Contact birthdays from the address books.
+namespace radicale_bridge
+
+priv struct Birthday {
+    uid: str,
+    name: str,
+    /// Absent when the contact leaves it out.
+    year: Option<i64>,
+    month: i64,
+    day: i64,
+}
+
+/// `1990-05-15`, `19900515`, `--0515` or `--05-15`, with or without a time.
+priv fn parse_birthday(params: str, value: str) -> Option<Birthday> {
+    let v = value.trim()
+    let no_year = v.starts_with("--")
+    let at: u64 = if no_year { 2 } else { 4 }
+    let year: Option<i64> = if no_year { .None } else { digits(v, 0, 4) }
+    if !no_year && year is .None { return .None }
+    if v.len() > at && v.byte(at) == '-' { at += 1 }
+    let .Some(month) = digits(v, at, 2) else { return .None }
+    at += 2
+    if v.len() > at && v.byte(at) == '-' { at += 1 }
+    let .Some(day) = digits(v, at, 2) else { return .None }
+    at += 2
+    if v.len() > at && v.byte(at) != 'T' { return .None }
+    if !valid_date(2000, month, day) { return .None }
+    // Apple writes "no year" as 1604.
+    if (year ?? 0) == 1604 || std.text.ascii_upper_str(params).contains("X-APPLE-OMIT-YEAR") { year = .None }
+    .Some(Birthday { uid: "", name: "", year, month, day })
+}
+
+/// The birthdays in a text of one or more vCards.
+priv fn birthdays_in(vcf: str) -> Vec<Birthday> {
+    let out: Vec<Birthday> = []
+    let card: Map<str, Prop> = Map.new()
+    for line in unfold(vcf) {
+        let .Some(p) = parse_line(line) else { continue }
+        // "item1.BDAY" is the grouped form of BDAY.
+        let dot = p.name.rfind(".") ?? p.name.len()
+        let name = if dot < p.name.len() { p.name[dot + 1..p.name.len()].clone() } else { p.name.clone() }
+        if name == "BEGIN" {
+            card = Map.new()
+        } else if name == "END" {
+            if birthday_of(card) is .Some(b) { out.push(b) }
+        } else if !card.contains(name) {
+            card.insert(name, p)
+        }
+    }
+    out
+}
+
+priv fn birthday_of(card: Map<str, Prop>) -> Option<Birthday> {
+    let .Some(bday) = card.get_cloned("BDAY") else { return .None }
+    let .Some(b) = parse_birthday(bday.params, bday.value) else { return .None }
+    let name = ""
+    if card.get_cloned("FN") is .Some(p) { name = p.value.trim() }
+    if name.len() == 0 && card.get_cloned("N") is .Some(p) {
+        // N is "Family;Given;..".
+        let parts = p.value.split(";")
+        let given = parts.get_cloned(1) ?? ""
+        name = "$given ${parts[0]}".trim()
+    }
+    b.name = if name.len() == 0 { "(no name)" } else { unescape(name) }
+    b.uid = match card.get_cloned("UID") {
+        .Some(p) => p.value.clone(),
+        .None => b.name.clone(),
+    }
+    .Some(b)
+}
+
+/// The day a birthday is celebrated in `year`: 28 February for 29 February in common years.
+priv fn celebrated(b: Birthday, year: i64) -> i64 {
+    day_number(year, b.month, std.num.min(b.day, month_len(year, b.month)))
+}
+
+/// List entries for the birthdays on days `[from, to)`.
+priv fn birthday_entries(z: Zones, now: i64, all: Vec<Birthday>, from: i64, to: i64) -> Vec<EventJson> {
+    let out: Vec<EventJson> = []
+    for b in all {
+        for year in ymd(from).y..ymd(to).y + 1 {
+            let day = celebrated(b, year)
+            if day < from || day >= to { continue }
+            let age = ""
+            if b.year is .Some(born) && year > born { age = " (${year - born})" }
+            let c = Comp { name: "VEVENT" }
+            set_prop(mut c, "UID", "", b.uid)
+            set_text(mut c, "SUMMARY", "🎂 ${b.name}$age")
+            let start = When.Day { day }
+            let e = event_json(z, now, c, BIRTHDAYS, start, shift(start, DAY), false)
+            e.time_label = "Birthday"
+            e.birthday = true
+            out.push(e)
+        }
+    }
+    out
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "face_to_album"
+    version: "0.1.0"
+    src: "src"
+    entry: "face_to_album.main"
+    deps: [
+        Dep { name: "common", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,471 @@
+/// The routes.
+namespace radicale_bridge
+
+priv struct Settings {
+    account: Account,
+    token: str,
+    home_zone: str,
+    /// Collection ids to expose; empty means all.
+    calendars: Vec<str>,
+    address_books: Vec<str>,
+}
+
+/// A request that cannot be answered, with its HTTP status.
+priv struct Problem {
+    status: u16,
+    message: str,
+}
+
+priv const HEALTH: u32 = 1
+priv const CALENDARS: u32 = 2
+priv const LIST_EVENTS: u32 = 3
+priv const CREATE_EVENT: u32 = 4
+priv const UPDATE_EVENT: u32 = 5
+priv const DELETE_EVENT: u32 = 6
+priv const GET_EVENT: u32 = 7
+priv const LIST_TODOS: u32 = 8
+priv const CREATE_TODO: u32 = 9
+priv const UPDATE_TODO: u32 = 10
+priv const DELETE_TODO: u32 = 11
+priv const GET_TODO: u32 = 12
+
+priv fn routes() -> Vec<service.Route> {
+    [
+        service.Route { method: .Get, path: "/health", id: HEALTH },
+        service.Route { method: .Get, path: "/calendars", id: CALENDARS },
+        service.Route { method: .Get, path: "/events", id: LIST_EVENTS },
+        service.Route { method: .Post, path: "/events", id: CREATE_EVENT },
+        service.Route { method: .Patch, path: "/events/{calendar}/{uid}", id: UPDATE_EVENT },
+        service.Route { method: .Delete, path: "/events/{calendar}/{uid}", id: DELETE_EVENT },
+        service.Route { method: .Get, path: "/event", id: GET_EVENT },
+        service.Route { method: .Get, path: "/todos", id: LIST_TODOS },
+        service.Route { method: .Post, path: "/todos", id: CREATE_TODO },
+        service.Route { method: .Patch, path: "/todos/{calendar}/{uid}", id: UPDATE_TODO },
+        service.Route { method: .Delete, path: "/todos/{calendar}/{uid}", id: DELETE_TODO },
+        service.Route { method: .Get, path: "/todo", id: GET_TODO },
+    ]
+}
+
+/// Everything a request may use outside the program.
+priv bundle Outside = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+
+priv layer Bridge(settings: Settings): http.WorkerHandler needs { Outside } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == HEALTH { return http.Outcome.Reply(http.Response.json(200, Health { ok: true })) }
+        if service.refuse(req, settings.token) is .Some(no) { return http.Outcome.Reply(no) }
+        http.Outcome.Reply(answer(settings, meta.route_id, req) catch {
+            Problem { status, message } => service.error(status, message),
+            DavError { message } => service.error(502, message),
+            Invalid { message } => service.error(422, message),
+            BadDate { text } => service.error(422, "invalid date '$text'"),
+            NoSuchZone { name } => service.error(500, "unknown time zone $name"),
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct Health { ok: bool }
+
+@derive(std.Json)
+priv struct CalendarRow { id: str, name: str, events: bool, todos: bool }
+
+@derive(std.Json)
+priv struct CalendarList { calendars: Vec<CalendarRow> }
+
+@derive(std.Json)
+priv struct EventList { events: Vec<EventJson>, from: str, to: str }
+
+@derive(std.Json)
+priv struct TodoList { todos: Vec<TodoJson>, open: u64 }
+
+@derive(std.Json)
+priv struct Deleted { deleted: str }
+
+priv fn answer(s: Settings, route: u32, req: http.Request) -> http.Response
+    needs { Outside } fails { Problem, DavError, Invalid, BadDate, NoSuchZone }
+{
+    let z = open_zones(s.home_zone)?
+    let now = div_floor(std.sys.Clock.wall().ns, 1_000_000_000)
+    let (calendar, uid) = (service.param(req, 0), service.param(req, 1))
+    if route == CALENDARS { return http.Response.json(200, list_calendars(s)?) }
+    if route == LIST_EVENTS { return http.Response.json(200, list_events(s, mut z, now, req)?) }
+    if route == LIST_TODOS { return http.Response.json(200, list_todos(s, mut z, now, req)?) }
+    if route == GET_EVENT || route == GET_TODO {
+        let (cal_id, item_uid) = split_key(service.query(req, "key") ?? "")?
+        if route == GET_EVENT {
+            let found = find_item(s, calendar_of(s, cal_id, "VEVENT")?, item_uid, "VEVENT")?
+            return http.Response.json(200, stored_event(mut z, now, found, cal_id)?)
+        }
+        let found = find_item(s, calendar_of(s, cal_id, "VTODO")?, item_uid, "VTODO")?
+        return http.Response.json(200, stored_todo(mut z, now, found.root, found.index, cal_id))
+    }
+    if route == DELETE_EVENT || route == DELETE_TODO {
+        let kind = if route == DELETE_EVENT { "VEVENT" } else { "VTODO" }
+        let found = find_item(s, calendar_of(s, calendar, kind)?, uid, kind)?
+        let _ = ask(s.account, "DELETE", found.item.href, if_match(found.item.etag), "")?
+        return http.Response.json(200, Deleted { deleted: uid })
+    }
+    let body = parse_fields(req.body_bytes())?
+    if route == CREATE_EVENT { return http.Response.json(200, create_event(s, mut z, now, body)?) }
+    if route == UPDATE_EVENT { return http.Response.json(200, update_event(s, mut z, now, calendar, uid, body)?) }
+    if route == CREATE_TODO { return http.Response.json(200, create_todo(s, mut z, now, body)?) }
+    http.Response.json(200, update_todo(s, mut z, now, calendar, uid, body)?)
+}
+
+// Finding things
+
+priv fn calendars_for(s: Settings, kind: str) -> Vec<Collection> needs { Outside } fails { DavError } {
+    let out: Vec<Collection> = []
+    for c in collections(s.account)? {
+        if c.is_calendar && c.kinds.contains(kind) && (s.calendars.len() == 0 || s.calendars.contains(c.id)) { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn calendar_of(s: Settings, id: str, kind: str) -> Collection needs { Outside } fails { Problem, DavError } {
+    for c in calendars_for(s, kind)? {
+        if c.id == id { return c.clone() }
+    }
+    fail Problem { status: 404, message: "Calendar '$id' not found or does not hold $kind" }
+}
+
+/// The calendar a new item goes to: the one asked for, else the first that takes such items.
+priv fn target_calendar(s: Settings, wanted: Option<str>, kind: str) -> Collection needs { Outside } fails { Problem, DavError } {
+    if wanted is .Some(id) && id.len() > 0 { return calendar_of(s, id, kind)? }
+    calendars_for(s, kind)?.get(0) catch { _ => fail Problem { status: 404, message: "No calendar supports $kind" } }
+}
+
+priv fn split_key(key: str) -> (str, str) fails { Problem } {
+    let at = key.find("/") ?? key.len()
+    if at + 1 >= key.len() { fail Problem { status: 422, message: "key must be '<calendar>/<uid>'" } }
+    (key[0..at].clone(), key[at + 1..key.len()].clone())
+}
+
+/// A stored object, parsed, and which of its components is the main one.
+priv struct Found {
+    item: Item,
+    root: Comp,
+    index: u64,
+}
+
+/// Searches the collection: file names need not match uids.
+priv fn find_item(s: Settings, calendar: Collection, uid: str, kind: str) -> Found needs { Outside } fails { Problem, DavError } {
+    for item in items(s.account, calendar.href, kind, .None)? {
+        let .Some(root) = parse_ical(item.data) else { continue }
+        let .Some(index) = master_index(root, kind) else { continue }
+        if (text(root.kids[index], "UID") ?? "") == uid { return Found { item: item.clone(), root, index } }
+    }
+    fail Problem { status: 404, message: "No item with uid '$uid'" }
+}
+
+// Reading
+
+priv fn list_calendars(s: Settings) -> CalendarList needs { Outside } fails { DavError } {
+    let out: Vec<CalendarRow> = []
+    for c in collections(s.account)? {
+        if !c.is_calendar || (s.calendars.len() > 0 && !s.calendars.contains(c.id)) { continue }
+        out.push(CalendarRow { id: c.id.clone(), name: c.name.clone(), events: c.kinds.contains("VEVENT"), todos: c.kinds.contains("VTODO") })
+    }
+    CalendarList { calendars: out }
+}
+
+priv fn number_query(req: http.Request, key: str, fallback: i64, min: i64) -> i64 fails { Problem } {
+    let .Some(raw) = service.query(req, key) else { return fallback }
+    let n = std.text.parse_i64(raw) catch { _ => fail Problem { status: 422, message: "$key must be a whole number" } }
+    if n < min || n > 366 { fail Problem { status: 422, message: "$key must be from $min to 366" } }
+    n
+}
+
+priv fn flag_query(req: http.Request, key: str, fallback: bool) -> bool fails { Problem } {
+    let .Some(raw) = service.query(req, key) else { return fallback }
+    match std.text.ascii_lower_str(raw) {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => fail Problem { status: 422, message: "$key must be true or false" },
+    }
+}
+
+priv struct Sortable<T> {
+    at: i64,
+    row: T,
+}
+
+priv fn list_events(s: Settings, mut z: Zones, now: i64, req: http.Request) -> EventList
+    needs { Outside } fails { Problem, DavError }
+{
+    let days = number_query(req, "days", 14, 1)?
+    let past = number_query(req, "past", 0, 0)?
+    let only = service.query(req, "calendar") ?? ""
+    let birthdays = flag_query(req, "birthdays", true)?
+    let today = today_at(z, now)
+    let (first, last) = (When.Time { wall: (today - past) * DAY, zone: HOME }, When.Time { wall: (today + days) * DAY, zone: HOME })
+    let (from, to) = (unix(z, first), unix(z, last))
+
+    let found: Vec<Sortable<EventJson>> = []
+    if birthdays && only.len() == 0 {
+        for c in collections(s.account)? {
+            if !c.is_address_book || (s.address_books.len() > 0 && !s.address_books.contains(c.id)) { continue }
+            let people = birthdays_in(ask(s.account, "GET", c.href, "", "")?)
+            for e in birthday_entries(z, now, people, today - past, today + days) {
+                let day = digits_date(e.day_key)
+                found.push(Sortable { at: unix(z, When.Day { day }), row: e.clone() })
+            }
+        }
+    }
+    let calendars: Vec<Collection> = if only.len() > 0 { [calendar_of(s, only, "VEVENT")?] } else { calendars_for(s, "VEVENT")? }
+    for c in calendars {
+        for item in items(s.account, c.href, "VEVENT", .Some((from, to)))? {
+            let .Some(root) = parse_ical(item.data) else { continue }
+            for o in occurrences(mut z, root, from, to) {
+                found.push(Sortable { at: unix(z, o.start), row: event_json(z, now, o.comp, c.id, o.start, o.end, o.recurring) })
+            }
+        }
+    }
+    found.sort_by { a, b => a.at.cmp(b.at) }
+    let events: Vec<EventJson> = []
+    for f in found { events.push(f.row.clone()) }
+    EventList { events, from: iso(z, first), to: iso(z, last) }
+}
+
+/// The day number of `YYYY-MM-DD`.
+priv fn digits_date(s: str) -> i64 {
+    day_number(digits(s, 0, 4) ?? 1970, digits(s, 5, 2) ?? 1, digits(s, 8, 2) ?? 1)
+}
+
+priv fn stored_event(mut z: Zones, now: i64, f: Found, calendar: str) -> EventJson needs { Outside } fails { Problem } {
+    event_of(mut z, now, f.root, f.index, calendar)?
+}
+
+/// The series itself, at its first occurrence.
+priv fn event_of(mut z: Zones, now: i64, root: Comp, index: u64, calendar: str) -> EventJson needs { Outside } fails { Problem } {
+    let c = root.kids[index].clone()
+    let .Some(start) = when_of(mut z, c, "DTSTART", root) else {
+        fail Problem { status: 502, message: "the stored event has no valid start" }
+    }
+    let end = end_of(mut z, c, start, root)
+    event_json(z, now, c, calendar, start, end, has(c, "RRULE") || has(c, "RDATE"))
+}
+
+priv fn stored_todo(mut z: Zones, now: i64, root: Comp, index: u64, calendar: str) -> TodoJson needs { Outside } {
+    let c = root.kids[index].clone()
+    let due = when_of(mut z, c, "DUE", root)
+    let completed_at = when_of(mut z, c, "COMPLETED", root)
+    todo_json(z, now, c, calendar, due, completed_at)
+}
+
+priv fn list_todos(s: Settings, mut z: Zones, now: i64, req: http.Request) -> TodoList
+    needs { Outside } fails { Problem, DavError }
+{
+    let include_completed = flag_query(req, "includeCompleted", false)?
+    let only = service.query(req, "calendar") ?? ""
+    let calendars: Vec<Collection> = if only.len() > 0 { [calendar_of(s, only, "VTODO")?] } else { calendars_for(s, "VTODO")? }
+    let found: Vec<Sortable<TodoJson>> = []
+    let open: u64 = 0
+    for c in calendars {
+        for item in items(s.account, c.href, "VTODO", .None)? {
+            let .Some(root) = parse_ical(item.data) else { continue }
+            let .Some(index) = master_index(root, "VTODO") else { continue }
+            if !include_completed && !is_open(root.kids[index]) { continue }
+            let row = stored_todo(mut z, now, root, index, c.id)
+            if !row.completed { open += 1 }
+            let at = match when_of(mut z, root.kids[index], "DUE", root) {
+                .Some(due) => unix(z, due),
+                .None => std.i64.MAX,
+            }
+            found.push(Sortable { at, row })
+        }
+    }
+    // Open first, then by due date with undated last, then priority (1 = highest, 0 = none).
+    found.sort_by { a, b =>
+        if a.row.completed != b.row.completed { if b.row.completed { Ordering.Less } else { Ordering.Greater } }
+        else if a.at != b.at { a.at.cmp(b.at) }
+        else { rank(a.row).cmp(rank(b.row)) }
+    }
+    let todos: Vec<TodoJson> = []
+    for f in found { todos.push(f.row.clone()) }
+    TodoList { todos, open }
+}
+
+priv fn rank(t: TodoJson) -> i64 { if t.priority == 0 { 10 } else { t.priority } }
+
+// Writing
+
+priv fn stamp_now(mut c: Comp, name: str, now: i64) {
+    set_prop(mut c, name, "", utc_stamp(now))
+}
+
+priv fn new_uid() -> str needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail Problem { status: 500, message: "no randomness available" } }
+    "${std.text.to_hex(bytes)}@radicale-bridge"
+}
+
+/// Wraps a new component in a calendar, giving it a uid.
+priv fn new_object(mut c: Comp, now: i64) -> Comp needs { std.sys.Random } fails { Problem } {
+    set_prop(mut c, "UID", "", new_uid()?)
+    stamp_now(mut c, "DTSTAMP", now)
+    let root = Comp { name: "VCALENDAR" }
+    set_prop(mut root, "PRODID", "", "-//radicale-bridge//EN")
+    set_prop(mut root, "VERSION", "", "2.0")
+    root.kids.push(c.clone())
+    root
+}
+
+priv fn save_new(s: Settings, calendar: Collection, root: Comp) needs { Outside } fails { DavError } {
+    let uid = text(root.kids[0], "UID") ?? ""
+    let slash = if calendar.href.ends_with("/") { "" } else { "/" }
+    put(s.account, "${calendar.href}$slash${uid.replace("@", "-")}.ics", "If-None-Match: *\r\n", to_ical(root))?
+}
+
+priv fn save_changed(s: Settings, mut f: Found, now: i64) needs { Outside } fails { DavError } {
+    let at = f.index
+    stamp_now(mut f.root.kids[at], "DTSTAMP", now)
+    stamp_now(mut f.root.kids[at], "LAST-MODIFIED", now)
+    put(s.account, f.item.href, if_match(f.item.etag), to_ical(f.root))?
+}
+
+/// A date-only value made a time: 09:00 at home.
+priv fn at_nine(w: When) -> When {
+    match w {
+        When.Day { day } => When.Time { wall: day * DAY + 9 * 3600, zone: HOME },
+        _ => w,
+    }
+}
+
+priv fn end_after_start(z: Zones, start: When, end: When) fails { Problem } {
+    if unix(z, end) <= unix(z, start) { fail Problem { status: 422, message: "end must be after start" } }
+}
+
+priv fn create_event(s: Settings, mut z: Zones, now: i64, body: Fields) -> EventJson
+    needs { Outside } fails { Problem, DavError, Invalid, BadDate }
+{
+    let title = field_str(body, "title")? ?? ""
+    let start_text = field_str(body, "start")? ?? ""
+    if title.len() == 0 || start_text.len() == 0 { fail Problem { status: 422, message: "title and start are required" } }
+    let all_day = field_bool(body, "allDay")? ?? false
+    let start = parse_when(start_text, all_day)?
+    if !all_day { start = at_nine(start) }
+    let end_text = field_str(body, "end")? ?? ""
+    let end = shift(start, if all_day { DAY } else { 3600 })
+    if end_text.len() > 0 {
+        // The last day of an all-day event is given inclusively, but stored exclusively.
+        end = parse_when(end_text, all_day)?
+        if end is When.Day { .. } && all_day { end = shift(end, DAY) }
+    }
+    end_after_start(z, start, end)?
+    let calendar = target_calendar(s, field_str(body, "calendar")?, "VEVENT")?
+    let c = Comp { name: "VEVENT" }
+    set_text(mut c, "SUMMARY", title)
+    set_when(mut c, "DTSTART", z, start)
+    set_when(mut c, "DTEND", z, if all_day { end } else { midnight(end) })
+    set_text(mut c, "LOCATION", field_str(body, "location")? ?? "")
+    set_text(mut c, "DESCRIPTION", field_str(body, "description")? ?? "")
+    let root = new_object(mut c, now)?
+    save_new(s, calendar, root)?
+    event_of(mut z, now, root, 0, calendar.id)?
+}
+
+/// A date-only value made a time: the start of that day.
+priv fn midnight(w: When) -> When {
+    match w {
+        When.Day { day } => When.Time { wall: day * DAY, zone: HOME },
+        _ => w,
+    }
+}
+
+/// A form field where empty means "unchanged".
+priv fn filled(body: Fields, key: str) -> Option<str> fails { Invalid } {
+    let v = field_str(body, key)?
+    if (v.clone() ?? "").len() == 0 { .None } else { v }
+}
+
+/// Edits the whole series of a recurring event. Moving only the start keeps the length.
+priv fn update_event(s: Settings, mut z: Zones, now: i64, calendar: str, uid: str, body: Fields) -> EventJson
+    needs { Outside } fails { Problem, DavError, Invalid, BadDate }
+{
+    let f = find_item(s, calendar_of(s, calendar, "VEVENT")?, uid, "VEVENT")?
+    let c = f.root.kids[f.index].clone()
+    let .Some(old_start) = when_of(mut z, c, "DTSTART", f.root) else {
+        fail Problem { status: 502, message: "the stored event has no valid start" }
+    }
+    let was_day = old_start is When.Day { .. }
+    let old_end = end_of(mut z, c, old_start, f.root)
+    let all_day_given = field_bool(body, "allDay")?
+    let all_day = all_day_given ?? was_day
+
+    if filled(body, "title")? is .Some(t) { set_text(mut c, "SUMMARY", t) }
+    if field_str(body, "location")? is .Some(t) { set_text(mut c, "LOCATION", t) }
+    if field_str(body, "description")? is .Some(t) { set_text(mut c, "DESCRIPTION", t) }
+
+    let end: Option<When> = .None
+    if filled(body, "end")? is .Some(t) {
+        let given = parse_when(t, all_day)?
+        // A bare date left over from an all-day form says nothing about a time of day.
+        if all_day { end = .Some(shift(given, DAY)) } else if given is When.Time { .. } { end = .Some(given) }
+    }
+    let start_text = filled(body, "start")?
+    let start = old_start
+    if start_text is .Some(_) || all_day_given is .Some(_) {
+        if start_text is .Some(t) { start = parse_when(t, all_day)? }
+        start = if all_day { When.Day { day: day_of(z, start) } } else { at_nine(start) }
+        if end is .None {
+            let length = if all_day { DAY } else { 3600 }
+            let old_length = between(z, old_start, old_end)
+            // An event stored without an end has no length to keep.
+            if all_day == was_day && old_length > 0 { length = old_length }
+            end = .Some(shift(start, length))
+        }
+        set_when(mut c, "DTSTART", z, start)
+    }
+    if end is .Some(e) {
+        end_after_start(z, start, e)?
+        drop_prop(mut c, "DURATION")
+        set_when(mut c, "DTEND", z, e)
+    }
+    let at = f.index
+    f.root.kids[at] = c
+    save_changed(s, mut f, now)?
+    event_of(mut z, now, f.root, f.index, calendar)?
+}
+
+priv fn apply_todo(mut c: Comp, z: Zones, now: i64, body: Fields) fails { Invalid, BadDate } {
+    if field_str(body, "title")? is .Some(t) { set_text(mut c, "SUMMARY", if t.len() == 0 { "(no title)" } else { t.clone() }) }
+    if field_str(body, "description")? is .Some(t) { set_text(mut c, "DESCRIPTION", t) }
+    if field_str(body, "due")? is .Some(t) {
+        if t.len() == 0 { drop_prop(mut c, "DUE") } else { set_when(mut c, "DUE", z, parse_when(t, false)?) }
+    }
+    if field_int(body, "priority")? is .Some(n) {
+        if n <= 0 { drop_prop(mut c, "PRIORITY") } else { set_prop(mut c, "PRIORITY", "", "${std.num.min(n, 9)}") }
+    }
+    if field_bool(body, "completed")? is .Some(done) {
+        drop_prop(mut c, "COMPLETED")
+        drop_prop(mut c, "PERCENT-COMPLETE")
+        set_prop(mut c, "STATUS", "", if done { "COMPLETED" } else { "NEEDS-ACTION" })
+        if done {
+            stamp_now(mut c, "COMPLETED", now)
+            set_prop(mut c, "PERCENT-COMPLETE", "", "100")
+        }
+    }
+}
+
+priv fn create_todo(s: Settings, mut z: Zones, now: i64, body: Fields) -> TodoJson
+    needs { Outside } fails { Problem, DavError, Invalid, BadDate }
+{
+    if (field_str(body, "title")? ?? "").len() == 0 { fail Problem { status: 422, message: "title is required" } }
+    let c = Comp { name: "VTODO" }
+    set_prop(mut c, "STATUS", "", "NEEDS-ACTION")
+    apply_todo(mut c, z, now, body)?
+    let calendar = target_calendar(s, field_str(body, "calendar")?, "VTODO")?
+    let root = new_object(mut c, now)?
+    save_new(s, calendar, root)?
+    stored_todo(mut z, now, root, 0, calendar.id)
+}
+
+priv fn update_todo(s: Settings, mut z: Zones, now: i64, calendar: str, uid: str, body: Fields) -> TodoJson
+    needs { Outside } fails { Problem, DavError, Invalid, BadDate }
+{
+    let f = find_item(s, calendar_of(s, calendar, "VTODO")?, uid, "VTODO")?
+    let at = f.index
+    apply_todo(mut f.root.kids[at], z, now, body)?
+    save_changed(s, mut f, now)?
+    stored_todo(mut z, now, f.root, f.index, calendar)
+}

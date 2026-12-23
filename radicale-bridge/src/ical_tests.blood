@@ -1,0 +1,65 @@
+namespace radicale_bridge
+
+test "a calendar survives parsing and writing" {
+    let source = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nX-A;P=\"q;r:s\":v\\, w\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let .Some(root) = parse_ical(source) else { return }
+    assert to_ical(root) == source
+    assert (prop_param(root.kids[0].props[0], "P") ?? "") == "q;r:s"
+}
+
+test "long lines fold between characters and unfold again" {
+    let c = Comp { name: "VEVENT" }
+    let title = "é🎂".clone()
+    for _ in 0..6 { title = "$title$title" }
+    set_text(mut c, "SUMMARY", title)
+    let written = to_ical(c)
+    for line in written.split("\r\n") { assert line.len() <= 75 }
+    let .Some(back) = parse_ical(written) else { return }
+    assert (text(back, "SUMMARY") ?? "") == title
+}
+
+test "text escapes round-trip" {
+    for s in ["a, b; c \\ d\ne", "\\n", ""] { assert unescape(escape(s)) == s }
+}
+
+test "broken input gives nothing instead of a crash" {
+    for s in ["", "END:VEVENT", "BEGIN:VCALENDAR", "BEGIN:VCALENDAR\nno colon\nEND", ":", ";:"] {
+        assert parse_ical(s) is .None
+    }
+}
+
+test "days convert both ways, over leap years and before 1970" {
+    assert day_number(1970, 1, 1) == 0
+    assert date_text(day_number(2000, 2, 29), "-") == "2000-02-29"
+    for i in 0..3000 {
+        let day = i.to_i64() * 401 - 700_000
+        let c = ymd(day)
+        assert day_number(c.y, c.m, c.d) == day
+    }
+    assert WEEKDAYS[weekday(day_number(2026, 12, 23)).to_u64()] == "Wed"
+}
+
+test "durations" {
+    assert (parse_duration("P1DT2H") ?? 0) == 93_600
+    assert (parse_duration("-PT15M") ?? 0) == -900
+    assert (parse_duration("P2W") ?? 0) == 1_209_600
+    assert parse_duration("P") is .None && parse_duration("soon") is .None
+}
+
+test "rules that never match end" {
+    let .Some(r) = parse_rule("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30") else { return }
+    assert rule_walls(r, 0, 0, std.i64.MAX, .None).len() == 0
+    assert parse_rule("BYDAY=MO") is .None && parse_rule("FREQ=NEVER") is .None
+}
+
+test "birthday forms" {
+    for v in ["1990-05-15", "19900515", "1990-05-15T00:00:00Z"] {
+        let .Some(b) = parse_birthday("", v) else { fail std.Malformed { at: 0 } }
+        assert (b.year ?? 0) == 1990 && b.month == 5 && b.day == 15
+    }
+    for v in ["--0515", "--05-15", "1604-05-15"] {
+        let .Some(b) = parse_birthday("", v) else { fail std.Malformed { at: 0 } }
+        assert b.year is .None && b.month == 5 && b.day == 15
+    }
+    for v in ["", "--", "1990", "1990-13-01", "circa 1800"] { assert parse_birthday("", v) is .None }
+}

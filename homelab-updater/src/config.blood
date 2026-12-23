@@ -1,0 +1,145 @@
+/// `targets.yml`: which machines there are and what may be done to them.
+namespace homelab_updater
+
+priv struct Target {
+    id: str,
+    name: str,
+    /// `truenas` or `ssh`.
+    kind: str,
+    allow_update: bool,
+    allow_reboot: bool,
+    // ssh
+    host: str,
+    port: str,
+    user: str,
+    // truenas
+    url: str,
+    api_key_file: str,
+    api_key_env: str,
+    tls_ca_file: str,
+    tls_server_name: str,
+    verify_tls: bool,
+}
+
+priv struct Config {
+    interval_seconds: u64 = 21_600,
+    targets: Vec<Target>,
+}
+
+priv struct BadConfig {
+    message: str,
+}
+
+/// `6h`, `30m`, `1d` or a number of seconds; at least five minutes.
+priv fn parse_interval(text: str) -> u64 fails { BadConfig } {
+    let t = text.trim()
+    let unit: u64 = 1
+    let number = t.clone()
+    if t.len() > 0 && !std.text.is_ascii_digit(t.byte(t.len() - 1)) {
+        unit = match t.byte(t.len() - 1) {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            _ => fail BadConfig { message: "invalid check_interval '$text'" },
+        }
+        number = t[0..t.len() - 1].trim()
+    }
+    let n = std.text.parse_u64(number) catch { _ => fail BadConfig { message: "invalid check_interval '$text'" } }
+    if n > 31_536_000 { fail BadConfig { message: "check_interval '$text' is too long" } }
+    std.num.max(n * unit, 300)
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+/// The scalar at `key`, with missing and null both absent.
+priv fn field(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Option<str> {
+    let .Some(id) = doc.get(map, key) else { return .None }
+    let .Some(at) = doc.resolve(id) else { return .None }
+    if doc.is_null(at) { return .None }
+    doc.as_str(at)
+}
+
+priv fn flag(doc: yaml.Doc, map: yaml.NodeId, key: str, fallback: bool) -> bool fails { BadConfig } {
+    let .Some(raw) = field(doc, map, key) else { return fallback }
+    match std.text.ascii_lower_str(raw) {
+        "true" | "yes" | "on" => true,
+        "false" | "no" | "off" => false,
+        _ => fail BadConfig { message: "$key must be true or false, not '$raw'" },
+    }
+}
+
+priv fn parse_target(doc: yaml.Doc, node: yaml.NodeId) -> Target fails { BadConfig } {
+    let id = field(doc, node, "id") ?? ""
+    if !valid_id(id) { fail BadConfig { message: "target id '$id' must be 1-64 letters, digits, - or _" } }
+    let kind = field(doc, node, "type") ?? ""
+    if kind == "truenas" {
+        // Keys belong in files or the environment, never in this (shareable) file.
+        for secret in ["api_key", "password", "token"] {
+            if doc.get(node, secret) is .Some(_) {
+                fail BadConfig { message: "target '$id': do not put '$secret' in targets.yml; use api_key_file (or api_key_env)" }
+            }
+        }
+        if doc.get(node, "api_key_file") is .Some(_) && doc.get(node, "api_key_env") is .Some(_) {
+            fail BadConfig { message: "target '$id': set api_key_file or api_key_env, not both" }
+        }
+    }
+    Target {
+        id: id.clone(),
+        name: field(doc, node, "name") ?? id,
+        kind: kind.clone(),
+        allow_update: flag(doc, node, "allow_update", true)?,
+        allow_reboot: if kind == "truenas" { false } else { flag(doc, node, "allow_reboot", kind == "ssh")? },
+        host: field(doc, node, "host") ?? "",
+        port: field(doc, node, "port") ?? "22",
+        user: field(doc, node, "user") ?? "homelab-updater",
+        url: field(doc, node, "url") ?? "",
+        api_key_file: field(doc, node, "api_key_file") ?? "",
+        api_key_env: field(doc, node, "api_key_env") ?? "TRUENAS_API_KEY",
+        tls_ca_file: field(doc, node, "tls_ca_file") ?? "",
+        tls_server_name: field(doc, node, "tls_server_name") ?? "",
+        verify_tls: flag(doc, node, "verify_tls", true)?,
+    }
+}
+
+priv fn parse_config(text: str) -> Config fails { BadConfig } {
+    let doc = yaml.parse(text) catch {
+        yaml.Error { line, col, msg, .. } => fail BadConfig { message: "line $line, column $col: $msg" },
+    }
+    let out = Config { targets: [] }
+    let .Some(root) = doc.root_id() else { return out }
+    if doc.is_null(root) { return out }
+    if !(doc.kind(root) is .Map) { fail BadConfig { message: "the file must hold 'targets:' and optionally 'check_interval:'" } }
+    if field(doc, root, "check_interval") is .Some(text) { out.interval_seconds = parse_interval(text)? }
+    let .Some(list_id) = doc.get(root, "targets") else { return out }
+    if doc.is_null(list_id) { return out }
+    if !(doc.kind(list_id) is .Seq) { fail BadConfig { message: "'targets' must be a list" } }
+    for i in 0..doc.child_count(list_id) {
+        let .Some(item) = doc.at(list_id, i) else { break }
+        let .Some(node) = doc.resolve(item) else { continue }
+        if !(doc.kind(node) is .Map) { fail BadConfig { message: "every target must hold 'id:', 'type:' and so on" } }
+        let t = parse_target(doc, node)?
+        for seen in out.targets {
+            if seen.id == t.id { fail BadConfig { message: "duplicate target id '${t.id}'" } }
+        }
+        out.targets.push(t)
+    }
+    out
+}
+
+priv fn load_config(path: str) -> Config needs { std.sys.Fs } fails { BadConfig } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail BadConfig { message: "$path: $kind" },
+        std.Malformed { .. } => fail BadConfig { message: "$path: not UTF-8 text" },
+    }
+    parse_config(text) catch {
+        BadConfig { message } => fail BadConfig { message: "$path: $message" },
+    }
+}

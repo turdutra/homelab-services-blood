@@ -1,0 +1,60 @@
+/// Incremental-sync state: when each album last synced, and with which options.
+namespace face_to_album
+
+@derive(std.Json)
+priv struct AlbumState {
+    config_hash: Option<str> = .None,
+    last_run_at: Option<str> = .None,
+}
+
+priv fn push_json_list(mut out: str, ids: Vec<str>) {
+    out.push("[")
+    for i in 0..ids.len() {
+        if i > 0 { out.push(", ") }
+        out.push(std.json.encode(ids[i]))
+    }
+    out.push("]")
+}
+
+/// Stable hash of the options that decide which assets match; a change forces a full scan.
+///
+/// The text hashed is what Python's `json.dumps(..., sort_keys=True)` produced, so state files
+/// written by the Python version stay valid.
+priv fn config_hash(o: Options) -> str {
+    let faces = o.faces.clone()
+    faces.sort()
+    let skipped = o.skip_faces.clone()
+    skipped.sort()
+    let raw = "{\"asset_type\": "
+    match o.asset_type {
+        .Some(kind) => raw.push(std.json.encode(kind)),
+        .None => raw.push("null"),
+    }
+    raw.push(", \"faces\": ")
+    push_json_list(mut raw, faces)
+    raw.push(", \"no_other_faces\": ${o.no_other_faces}, \"require_all_faces\": ${o.require_all_faces}, \"skip_faces\": ")
+    push_json_list(mut raw, skipped)
+    raw.push("}")
+    let digest: Vec<u8> = []
+    digest.push_bytes(std.crypto.sha256(raw))
+    let hex = std.text.to_hex(digest)
+    hex[0..16].clone()
+}
+
+/// The saved state, or an empty one when the file is missing or corrupt.
+priv fn load_state(path: str) -> Map<str, AlbumState> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.json.decode<Map<str, AlbumState>>(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { kind, path: at } => if kind is .NotFound { Map.new() } else { fail std.sys.IoError { kind, path: at } },
+        std.Malformed { .. } => Map.new(),
+        std.json.Bad { .. } => Map.new(),
+    }
+}
+
+/// Replaces the file atomically, so a crash never leaves half a state behind.
+priv fn save_state(path: str, state: Map<str, AlbumState>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (std.path.parent(path) ?? "").len() > 0 { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")? }
+    let text = std.json.encode(state)
+    std.sys.Fs.write_atomic(path, std.json.format_pretty(text) ?? text)?
+}

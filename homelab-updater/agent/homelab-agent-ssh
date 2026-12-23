@@ -1,0 +1,17 @@
+#!/bin/sh
+# Forced command for the homelab-updater SSH key (see install.sh). The key can only ever run
+# this script, and this script only passes verbs listed in /etc/homelab-agent.allowed (root-owned,
+# written by install.sh) to the root agent.
+VERB="$SSH_ORIGINAL_COMMAND"
+case "$VERB" in
+  check|update|reboot) ;;
+  *) echo "homelab-agent-ssh: command not allowed" >&2; exit 2 ;;
+esac
+if ! grep -qx "$VERB" /etc/homelab-agent.allowed 2>/dev/null; then
+  echo "homelab-agent-ssh: '$VERB' is disabled on this machine" >&2
+  exit 3
+fi
+if [ "$(id -u)" = 0 ]; then
+  exec /usr/local/sbin/homelab-agent "$VERB"
+fi
+exec sudo -n /usr/local/sbin/homelab-agent "$VERB"

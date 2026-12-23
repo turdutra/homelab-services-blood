@@ -1,0 +1,206 @@
+/// The occurrences of a stored event inside a time window.
+namespace radicale_bridge
+
+/// One occurrence: `comp` supplies the text, `start` and `end` the time.
+priv struct Occurrence {
+    comp: Comp,
+    start: When,
+    end: When,
+    recurring: bool,
+}
+
+/// An override of one occurrence, or with RANGE=THISANDFUTURE of all from there on.
+priv struct Override {
+    comp: Comp,
+    /// The occurrence it replaces, also in unix time.
+    id: When,
+    replaces: i64,
+    start: When,
+    end: When,
+    onward: bool,
+    used: bool = false,
+}
+
+/// DTEND, else DTSTART plus DURATION, else a day for a date and nothing for a time.
+priv fn end_of(mut z: Zones, c: Comp, start: When, root: Comp) -> When needs { std.sys.Fs } {
+    if when_of(mut z, c, "DTEND", root) is .Some(end) { return end }
+    if prop(c, "DURATION") is .Some(p) {
+        if parse_duration(p.value.trim()) is .Some(secs) { return shift(start, secs) }
+    }
+    if start is When.Day { .. } { shift(start, DAY) } else { start }
+}
+
+/// The dates listed by every `name` property (EXDATE, RDATE). Periods count by their start.
+priv fn date_list(mut z: Zones, c: Comp, name: str, root: Comp) -> Vec<When> needs { std.sys.Fs } {
+    let out: Vec<When> = []
+    for p in c.props {
+        if p.name != name { continue }
+        for one in p.value.split(",") {
+            let stamp = one.trim()
+            let slash = stamp.find("/") ?? stamp.len()
+            let single = Prop { name: name.clone(), params: p.params.clone(), value: stamp[0..slash].clone() }
+            if read_when(mut z, single, root) is .Some(w) { out.push(w) }
+        }
+    }
+    out
+}
+
+priv fn overlaps(z: Zones, start: When, end: When, from: i64, to: i64) -> bool {
+    let (a, b) = (unix(z, start), unix(z, end))
+    if a == b { a >= from && a < to } else { std.num.min(a, b) < to && std.num.max(a, b) > from }
+}
+
+/// UNTIL on the clock the event runs on.
+priv fn until_wall(z: Zones, until: str, zone: u64, whole_days: bool) -> Option<i64> {
+    let .Some(w) = parse_stamp(until, zone) else { return .None }
+    match w {
+        // A date without a time includes all of that day.
+        When.Day { day } => .Some(if whole_days { day * DAY } else { day * DAY + DAY - 1 }),
+        When.Time { wall, zone: in_zone } => {
+            if whole_days { return .Some(div_floor(wall, DAY) * DAY) }
+            if in_zone == zone { return .Some(wall) }
+            let at = unix(z, w)
+            // The offset at the end itself, found from a first guess at the wall time.
+            .Some(at + offset_of_wall(z, at + offset_of_wall(z, at, zone), zone))
+        },
+    }
+}
+
+/// What EXDATE takes out of a series: exact times, and whole days.
+priv struct Skip {
+    times: Set<i64>,
+    days: Set<i64>,
+}
+
+priv fn Skip.covers(s: Skip, w: When, at: i64) -> bool {
+    let day = match w {
+        When.Day { day: d } => d,
+        When.Time { wall, .. } => div_floor(wall, DAY),
+    }
+    s.times.contains(at) || s.days.contains(day)
+}
+
+priv fn skipped(mut z: Zones, c: Comp, root: Comp) -> Skip needs { std.sys.Fs } {
+    let out = Skip { times: [], days: [] }
+    for w in date_list(mut z, c, "EXDATE", root) {
+        match w {
+            When.Day { day } => { let _ = out.days.insert(day) },
+            When.Time { .. } => { let _ = out.times.insert(unix(z, w)) },
+        }
+    }
+    out
+}
+
+/// When the main component `c` starts: its rules' results and RDATEs, less its EXDATEs.
+priv fn series_starts(mut z: Zones, c: Comp, start: When, root: Comp, skip: Skip, from: i64, to: i64) -> Vec<When> needs { std.sys.Fs } {
+    let (first, zone, whole_days) = match start {
+        When.Day { day } => (day * DAY, HOME, true),
+        When.Time { wall, zone } => (wall, zone, false),
+    }
+    let found: Vec<When> = [start]
+    for p in c.props {
+        if p.name != "RRULE" { continue }
+        let .Some(rule) = parse_rule(p.value) else { continue }
+        let until: Option<i64> = match rule.until {
+            .Some(u) => until_wall(z, u, zone, whole_days),
+            .None => .None,
+        }
+        // Two spare days on each side cover any difference between clocks.
+        for wall in rule_walls(rule, first, from - 2 * DAY, to + 2 * DAY, until) {
+            found.push(if whole_days { When.Day { day: div_floor(wall, DAY) } } else { When.Time { wall, zone } })
+        }
+    }
+    for w in date_list(mut z, c, "RDATE", root) { found.push(w) }
+
+    let seen: Set<i64> = []
+    let out: Vec<When> = []
+    for w in found {
+        let at = unix(z, w)
+        if skip.covers(w, at) || !seen.insert(at) { continue }
+        out.push(w)
+    }
+    out
+}
+
+/// The overrides in `parts`; of two for the same occurrence the higher SEQUENCE counts.
+priv fn overrides_of(mut z: Zones, parts: Vec<Comp>, root: Comp) -> Vec<Override> needs { std.sys.Fs } {
+    let out: Vec<Override> = []
+    let sequences: Vec<i64> = []
+    for c in parts {
+        let .Some(p) = prop(c, "RECURRENCE-ID") else { continue }
+        let .Some(id) = read_when(mut z, p, root) else { continue }
+        let .Some(start) = when_of(mut z, c, "DTSTART", root) else { continue }
+        let end = end_of(mut z, c, start, root)
+        let sequence = std.text.parse_i64(text(c, "SEQUENCE") ?? "-1") ?? -1
+        let one = Override {
+            comp: c.clone(),
+            id,
+            replaces: unix(z, id),
+            start,
+            end,
+            onward: std.text.eq_ignore_ascii_case(prop_param(p, "RANGE") ?? "", "THISANDFUTURE"),
+        }
+        let at = out.find_index { o => o.replaces == one.replaces } ?? out.len()
+        if at == out.len() {
+            out.push(one)
+            sequences.push(sequence)
+        } else if sequence >= sequences[at] {
+            out[at] = one
+            sequences[at] = sequence
+        }
+    }
+    out.sort_by { a, b => a.replaces.cmp(b.replaces) }
+    out
+}
+
+/// Every occurrence of the event stored in `root` that overlaps `[from, to)` (unix time).
+priv fn occurrences(mut z: Zones, root: Comp, from: i64, to: i64) -> Vec<Occurrence> needs { std.sys.Fs } {
+    let out: Vec<Occurrence> = []
+    let parts = kids_of(root, "VEVENT")
+    let changed = overrides_of(mut z, parts, root)
+    let main: Option<Comp> = .None
+    for c in parts {
+        if !has(c, "RECURRENCE-ID") && has(c, "DTSTART") { main = .Some(c.clone()) }
+    }
+    let skip = Skip { times: [], days: [] }
+    if main is .Some(c) { skip = skipped(mut z, c, root) }
+    if main is .Some(c) && when_of(mut z, c, "DTSTART", root) is .Some(start) {
+        let recurring = has(c, "RRULE") || has(c, "RDATE")
+        let length = between(z, start, end_of(mut z, c, start, root))
+        // An event that began before the window may still be running, and a series moved by a
+        // THISANDFUTURE override starts elsewhere than its rule says.
+        let reach = std.num.max(length, 0)
+        for o in changed {
+            let moved = unix(z, o.start) - o.replaces
+            let size = if moved < 0 { 0 - moved } else { moved }
+            reach = std.num.max(reach, size + std.num.max(unix(z, o.end) - unix(z, o.start), 0))
+        }
+        for at in series_starts(mut z, c, start, root, skip, from - reach, to + reach) {
+            let id = unix(z, at)
+            let exact = changed.find_index { o => o.replaces == id } ?? changed.len()
+            if exact < changed.len() {
+                changed[exact].used = true
+                let o = changed[exact].clone()
+                if overlaps(z, o.start, o.end, from, to) { out.push(Occurrence { comp: o.comp.clone(), start: o.start, end: o.end, recurring: true }) }
+                continue
+            }
+            let (template, begin, size) = (c.clone(), at, length)
+            for o in changed {
+                if o.onward && o.replaces < id {
+                    template = o.comp.clone()
+                    begin = shift(at, unix(z, o.start) - o.replaces)
+                    size = between(z, o.start, o.end)
+                }
+            }
+            let end = shift(begin, size)
+            if overlaps(z, begin, end, from, to) { out.push(Occurrence { comp: template, start: begin, end, recurring }) }
+        }
+    }
+    // Overrides of occurrences the rule did not produce, or stored without their series.
+    for o in changed {
+        if !o.used && !skip.covers(o.id, o.replaces) && overlaps(z, o.start, o.end, from, to) {
+            out.push(Occurrence { comp: o.comp.clone(), start: o.start, end: o.end, recurring: true })
+        }
+    }
+    out
+}

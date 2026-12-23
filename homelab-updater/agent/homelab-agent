@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""homelab-agent: check for, install, or reboot after OS updates. Runs as root via sudo.
+
+Usage: homelab-agent check|update|reboot
+
+Supports Debian-family systems (apt, e.g. Raspberry Pi OS) and PiKVM (Arch, read-only root,
+updated with pikvm-update). `check` prints one JSON object. `update` and `reboot` stream a
+human-readable log and end with a line "@@RESULT {json}".
+"""
+
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+# Survives until reboot (tmpfs), which is exactly the lifetime of "reboot required".
+REBOOT_MARKER = "/run/homelab-agent-reboot-required"
+APT_ENV = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a", "LC_ALL": "C"}
+
+
+def os_name() -> str:
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return platform.system()
+
+
+def kind() -> str:
+    if shutil.which("pikvm-update"):
+        return "pikvm"
+    if shutil.which("apt-get"):
+        return "apt"
+    if shutil.which("pacman"):
+        return "pacman"
+    raise SystemExit("unsupported system: no apt-get, pacman or pikvm-update found")
+
+
+# --- parsing (pure functions, unit-tested) ------------------------------------
+
+APT_INST = re.compile(r"^Inst (\S+) (?:\[(\S+)\] )?\((\S+)")
+
+
+def parse_apt_simulation(output: str) -> list[dict]:
+    """Parse `apt-get -s dist-upgrade` 'Inst pkg [old] (new suite [arch])' lines."""
+    updates = []
+    for line in output.splitlines():
+        m = APT_INST.match(line)
+        if m:
+            updates.append({"name": m.group(1), "current": m.group(2) or "", "available": m.group(3)})
+    return updates
+
+
+PACMAN_QU = re.compile(r"^(\S+) (\S+) -> (\S+)")
+
+
+def parse_pacman_qu(output: str) -> list[dict]:
+    """Parse `pacman -Qu` 'pkg old -> new' lines."""
+    updates = []
+    for line in output.splitlines():
+        m = PACMAN_QU.match(line.strip())
+        if m:
+            updates.append({"name": m.group(1), "current": m.group(2), "available": m.group(3)})
+    return updates
+
+
+# --- checks -------------------------------------------------------------------
+
+
+def run(cmd, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def reboot_required(system: str) -> bool:
+    if os.path.exists(REBOOT_MARKER) or os.path.exists("/var/run/reboot-required"):
+        return True
+    if system in ("pikvm", "pacman"):
+        # Arch removes the running kernel's modules when the kernel is upgraded.
+        return not os.path.isdir(f"/usr/lib/modules/{platform.release()}")
+    return False
+
+
+def check_apt() -> list[dict]:
+    refresh = run(["apt-get", "update", "-qq"], env=APT_ENV)
+    if refresh.returncode != 0:
+        raise RuntimeError("apt-get update failed: " + refresh.stderr.strip()[-500:])
+    sim = run(["apt-get", "-s", "-o", "Debug::NoLocking=1", "dist-upgrade"], env=APT_ENV)
+    if sim.returncode != 0:
+        raise RuntimeError("apt-get -s dist-upgrade failed: " + sim.stderr.strip()[-500:])
+    return parse_apt_simulation(sim.stdout)
+
+
+def check_pacman() -> list[dict]:
+    """Sync into a temporary database (like checkupdates) so the read-only root is never touched."""
+    with tempfile.TemporaryDirectory(prefix="homelab-agent-") as db:
+        os.symlink("/var/lib/pacman/local", os.path.join(db, "local"))
+        sync = run(["pacman", "-Sy", "--dbpath", db, "--logfile", "/dev/null"])
+        if sync.returncode != 0:
+            raise RuntimeError("pacman -Sy failed: " + sync.stderr.strip()[-500:])
+        qu = run(["pacman", "-Qu", "--dbpath", db])
+        # pacman -Qu exits 1 when there is nothing to upgrade.
+        if qu.returncode not in (0, 1):
+            raise RuntimeError("pacman -Qu failed: " + qu.stderr.strip()[-500:])
+        return parse_pacman_qu(qu.stdout)
+
+
+def cmd_check():
+    system = kind()
+    updates = check_apt() if system == "apt" else check_pacman()
+    print(json.dumps({
+        "kind": system,
+        "host": platform.node(),
+        "os": os_name(),
+        "updates": updates,
+        "rebootRequired": reboot_required(system),
+    }))
+
+
+# --- actions ------------------------------------------------------------------
+
+
+def stream(cmd, env=None, stdin_text=None) -> int:
+    print("$ " + " ".join(cmd), flush=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+                            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL)
+    if stdin_text is not None:
+        proc.stdin.write(stdin_text)
+        proc.stdin.close()
+    for line in proc.stdout:
+        print(line.rstrip(), flush=True)
+    return proc.wait()
+
+
+def result(ok: bool, **extra):
+    print("@@RESULT " + json.dumps({"ok": ok, **extra}), flush=True)
+    return 0 if ok else 1
+
+
+def cmd_update() -> int:
+    system = kind()
+    if system == "apt":
+        code = stream(["apt-get", "update"], env=APT_ENV)
+        if code == 0:
+            code = stream(["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef",
+                           "-o", "Dpkg::Options::=--force-confold", "dist-upgrade"], env=APT_ENV)
+        if code == 0:
+            stream(["apt-get", "-y", "autoremove"], env=APT_ENV)
+    elif system == "pikvm":
+        # pikvm-update handles rw/ro and keyring refreshes; answer any confirmation prompt.
+        code = stream(["pikvm-update"], stdin_text="y\n" * 20)
+        if code == 0:
+            open(REBOOT_MARKER, "w").close()  # PiKVM recommends a reboot after every update
+    else:
+        code = stream(["pacman", "-Syu", "--noconfirm"])
+    return result(code == 0, exitCode=code, rebootRequired=reboot_required(system))
+
+
+def cmd_reboot() -> int:
+    print("Rebooting in 5 seconds", flush=True)
+    # Detach so the SSH session can report success before the machine goes down.
+    subprocess.Popen(["sh", "-c", "sleep 5; systemctl reboot"], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return result(True)
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or sys.argv[1] not in ("check", "update", "reboot"):
+        print("usage: homelab-agent check|update|reboot", file=sys.stderr)
+        return 2
+    if os.geteuid() != 0:
+        print("homelab-agent must run as root", file=sys.stderr)
+        return 2
+    try:
+        if sys.argv[1] == "check":
+            cmd_check()
+            return 0
+        return cmd_update() if sys.argv[1] == "update" else cmd_reboot()
+    except Exception as e:  # report as structured output, never a bare traceback
+        print(json.dumps({"error": str(e)}) if sys.argv[1] == "check" else f"error: {e}", flush=True)
+        if sys.argv[1] != "check":
+            result(False, error=str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

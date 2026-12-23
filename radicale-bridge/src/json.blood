@@ -1,0 +1,188 @@
+/// What the API sends and accepts. The widgets cannot format dates, so labels come ready-made.
+namespace radicale_bridge
+
+/// The calendar id of birthday entries, which cannot be edited.
+priv const BIRTHDAYS: str = "birthdays"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct EventJson {
+    uid: str,
+    calendar: str,
+    key: str,
+    title: str,
+    start: Option<str>,
+    end: Option<str>,
+    /// The inclusive last day of an all-day event.
+    last_day: Option<str>,
+    all_day: bool,
+    location: str,
+    description: str,
+    recurring: bool,
+    day_key: str,
+    day_label: str,
+    time_label: str,
+    start_form: str,
+    end_form: str,
+    birthday: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TodoJson {
+    uid: str,
+    calendar: str,
+    key: str,
+    title: str,
+    due: Option<str>,
+    completed: bool,
+    completed_at: Option<str>,
+    priority: i64,
+    description: str,
+    due_label: str,
+    due_form: str,
+    overdue: bool,
+}
+
+/// `Today`, `Tomorrow`, `Wed 24 Dec`, or with the year when it is another one.
+priv fn day_label(day: i64, today: i64) -> str {
+    match day - today {
+        0 => return "Today",
+        1 => return "Tomorrow",
+        -1 => return "Yesterday",
+        _ => {},
+    }
+    let c = ymd(day)
+    let label = "${WEEKDAYS[weekday(day).to_u64()]} ${c.d} ${MONTHS[(c.m - 1).to_u64()]}"
+    if c.y == ymd(today).y { label } else { "$label ${c.y}" }
+}
+
+priv fn time_label(z: Zones, today: i64, start: When, end: When) -> str {
+    match start {
+        When.Day { day } => {
+            let last = day_of(z, end) - 1
+            if last <= day { "All day" } else { "All day · until ${day_label(last, today)}" }
+        },
+        When.Time { .. } => {
+            let (s, e) = (home_wall(z, start), home_wall(z, end))
+            if s == e { hour_minute(s) }
+            else if div_floor(s, DAY) == div_floor(e, DAY) { "${hour_minute(s)} – ${hour_minute(e)}" }
+            else { "${hour_minute(s)} – ${day_label(div_floor(e, DAY), today)} ${hour_minute(e)}" }
+        },
+    }
+}
+
+priv fn today_at(z: Zones, now: i64) -> i64 { div_floor(now + home_offset(z, now), DAY) }
+
+priv fn title_of(c: Comp) -> str {
+    let t = text(c, "SUMMARY") ?? ""
+    if t.len() == 0 { "(no title)" } else { t }
+}
+
+priv fn event_json(z: Zones, now: i64, c: Comp, calendar: str, start: When, end: When, recurring: bool) -> EventJson {
+    let uid = text(c, "UID") ?? ""
+    let today = today_at(z, now)
+    let all_day = start is When.Day { .. }
+    let day = day_of(z, start)
+    let last: When = if all_day { When.Day { day: day_of(z, end) - 1 } } else { end }
+    EventJson {
+        uid: uid.clone(),
+        calendar: calendar.clone(),
+        key: "$calendar/$uid",
+        title: title_of(c),
+        start: .Some(iso(z, start)),
+        end: .Some(iso(z, end)),
+        last_day: if all_day { .Some(iso(z, last)) } else { .None },
+        all_day,
+        location: text(c, "LOCATION") ?? "",
+        description: text(c, "DESCRIPTION") ?? "",
+        recurring,
+        day_key: date_text(day, "-"),
+        day_label: day_label(day, today),
+        time_label: time_label(z, today, start, end),
+        start_form: form(z, start),
+        end_form: form(z, last),
+        birthday: false,
+    }
+}
+
+priv fn is_completed(c: Comp) -> bool { std.text.eq_ignore_ascii_case(text(c, "STATUS") ?? "", "COMPLETED") }
+
+/// Whether a to-do still has to be done.
+priv fn is_open(c: Comp) -> bool {
+    !has(c, "COMPLETED") && !is_completed(c) && !std.text.eq_ignore_ascii_case(text(c, "STATUS") ?? "", "CANCELLED")
+}
+
+priv fn todo_json(z: Zones, now: i64, c: Comp, calendar: str, due: Option<When>, completed_at: Option<When>) -> TodoJson {
+    let uid = text(c, "UID") ?? ""
+    let today = today_at(z, now)
+    let out = TodoJson {
+        uid: uid.clone(),
+        calendar: calendar.clone(),
+        key: "$calendar/$uid",
+        title: title_of(c),
+        due: .None,
+        completed: is_completed(c),
+        completed_at: .None,
+        priority: std.text.parse_i64((text(c, "PRIORITY") ?? "").trim()) ?? 0,
+        description: text(c, "DESCRIPTION") ?? "",
+        due_label: "",
+        due_form: "",
+        overdue: false,
+    }
+    if completed_at is .Some(w) { out.completed_at = .Some(iso(z, w)) }
+    if due is .Some(w) {
+        let day = day_of(z, w)
+        out.due = .Some(iso(z, w))
+        out.due_label = day_label(day, today)
+        if w is When.Time { .. } { out.due_label.push(" ${hour_minute(home_wall(z, w))}") }
+        out.due_form = date_text(day, "-")
+        out.overdue = !out.completed && day < today
+    }
+    out
+}
+
+/// A request body's fields. Widgets may send numbers and switches as text, so those are read
+/// leniently; null means the field was not sent.
+priv struct Fields {
+    root: std.json.Value,
+}
+
+priv struct Invalid {
+    message: str,
+}
+
+priv fn parse_fields(body: [u8]) -> Fields fails { Invalid } {
+    let root = std.json.Value.parse_bytes(body) catch { _ => fail Invalid { message: "the body is not valid JSON" } }
+    if !root.is_object() { fail Invalid { message: "the body must be a JSON object" } }
+    Fields { root }
+}
+
+priv fn field_str(f: Fields, key: str) -> Option<str> fails { Invalid } {
+    let .Some(v) = f.root.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(s) = v.as_str() else { fail Invalid { message: "$key must be text" } }
+    .Some(s)
+}
+
+priv fn field_bool(f: Fields, key: str) -> Option<bool> fails { Invalid } {
+    let .Some(v) = f.root.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_bool() is .Some(b) { return .Some(b) }
+    if v.as_str() is .Some(s) {
+        if s == "true" { return .Some(true) }
+        if s == "false" { return .Some(false) }
+    }
+    fail Invalid { message: "$key must be true or false" }
+}
+
+priv fn field_int(f: Fields, key: str) -> Option<i64> fails { Invalid } {
+    let .Some(v) = f.root.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_str() is .Some(s) {
+        let n: Option<i64> = try std.text.parse_i64(s)
+        if n is .Some(_) { return n }
+    }
+    fail Invalid { message: "$key must be a whole number" }
+}

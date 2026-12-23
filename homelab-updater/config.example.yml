@@ -1,0 +1,37 @@
+# homelab-updater targets. Mount as /config/targets.yml; reload with POST /reload or a restart.
+check_interval: 6h          # how often every target is checked (minimum 5m)
+
+targets:
+  # TrueNAS apps, via the TrueNAS API (no SSH). One key file per TrueNAS, in the secrets
+  # folder (never put the key itself in this file).
+  - id: truenas
+    name: TrueNAS apps
+    type: truenas
+    url: https://truenas.example.lan   # must be https: TrueNAS revokes keys sent over plain http
+    api_key_file: /secrets/truenas.key
+    # Only for a self-signed certificate or your own CA (see the README):
+    # tls_ca_file: /config/truenas.pem
+    # tls_server_name: localhost
+
+  # A second TrueNAS is just another target with its own key file.
+  # - id: truenas-backup
+  #   name: Backup NAS apps
+  #   type: truenas
+  #   url: https://backup-nas.example.lan
+  #   api_key_file: /secrets/truenas-backup.key
+
+  # Machines prepared with agent/install.sh. `user` is what install.sh printed.
+  - id: pi
+    name: Raspberry Pi
+    type: ssh
+    host: 192.168.1.20
+    user: homelab-updater
+    allow_reboot: true
+
+  - id: pikvm
+    name: PiKVM
+    type: ssh
+    host: 192.168.1.21
+    user: root
+    allow_update: true
+    allow_reboot: false       # it is the rescue console: reboot it by hand

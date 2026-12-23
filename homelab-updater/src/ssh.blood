@@ -1,0 +1,170 @@
+/// Machines reached over SSH, where `homelab-agent` does the work. The whole system is updated at
+/// once.
+namespace homelab_updater
+
+/// A machine that could not be checked or changed, in words for the user.
+priv struct DriverError {
+    message: str,
+}
+
+/// What a check found.
+priv struct Finding {
+    kind: str,
+    os: str = "",
+    items: Vec<Update>,
+    reboot_required: bool = false,
+}
+
+priv const MINUTE_NS: u64 = 60_000_000_000
+
+priv fn quiet_remove(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// A private copy of the SSH key. ssh refuses keys others can read, and the owner and mode of a
+/// mounted file are hard to get right. Without a key, the configured path, for ssh to complain.
+priv fn copy_key(path: str) -> (str, bool) needs { std.sys.Fs, std.sys.Random } fails { DriverError } {
+    let key = std.sys.Fs.read(path) catch { _ => return (path.clone(), false) }
+    defer key.zeroize()
+    let random = std.sys.Random.bytes(8) catch { _ => fail DriverError { message: "no randomness available" } }
+    let copy = "/tmp/ssh-key-${std.text.to_hex(random)}"
+    write_private(copy, key) catch { e => fail DriverError { message: "cannot copy the SSH key to $copy: ${e.kind}" } }
+    (copy, true)
+}
+
+priv fn write_private(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn ssh_command(s: Settings, t: Target, key: str, verb: str) -> std.sys.Command fails { DriverError } {
+    if t.host.len() == 0 { fail DriverError { message: "the target has no 'host'" } }
+    let c = std.sys.command(s.ssh_binary)
+    let args = [
+        "-i", key.clone(), "-p", t.port.clone(),
+        "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
+        // The first connection pins the host key; any later change is refused.
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "UserKnownHostsFile=${s.data_dir}/known_hosts",
+        "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=30",
+        "${t.user}@${t.host}", verb.clone(),
+    ]
+    for a in args { std.sys.arg(mut c, a) }
+    c
+}
+
+/// The end of `s`, at most `max` bytes.
+priv fn last_bytes(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[s.floor_char_boundary(s.len() - max)..s.len()].clone()
+}
+
+/// Reads the agent's report, the last line it printed.
+priv fn read_report(out: std.sys.Output) -> Finding fails { DriverError } {
+    let lines = out.stdout.trim().lines()
+    let line = if lines.len() > 0 { lines[lines.len() - 1].clone() } else { "" }
+    let v = std.json.Value.parse(line) catch { _ => std.json.Value.Null }
+    if !v.is_object() {
+        let why = if out.stderr.trim().len() > 0 { out.stderr.trim() } else { out.stdout.trim() }
+        if why.len() == 0 { why = "ssh exited with ${out.status}" }
+        fail DriverError { message: last_bytes(why, 400) }
+    }
+    if v.get_view("error") is .Some(e) { fail DriverError { message: e.as_str() ?? "the agent failed" } }
+    let found = Finding { kind: text_in(v, "kind") ?? "ssh", os: text_in(v, "os") ?? "", items: [] }
+    if v.get_view("rebootRequired") is .Some(b) { found.reboot_required = b.as_bool() ?? false }
+    if v.get_view("updates") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(u) = list.at_view(i) else { break }
+            found.items.push(Update { name: text_in(u, "name") ?? "", current: text_in(u, "current") ?? "", available: text_in(u, "available") ?? "" })
+        }
+    }
+    found
+}
+
+/// The text at `key`; empty text counts as absent.
+priv fn text_in(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    let .Some(s) = field.as_str() else { return .None }
+    if s.len() == 0 { .None } else { .Some(s) }
+}
+
+priv fn ssh_check(s: Settings, t: Target) -> Finding needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { DriverError } {
+    let (key, copied) = copy_key(s.ssh_key_file)?
+    defer { if copied { quiet_remove(key) } }
+    let c = ssh_command(s, t, key, "check")?
+    std.sys.timeout(mut c, 5 * MINUTE_NS)
+    let out = std.sys.Process.run_status(c) catch { e => fail DriverError { message: "cannot run ssh: ${e.kind}" } }
+    if out.timed_out { fail DriverError { message: "check timed out after 5 minutes" } }
+    read_report(out)?
+}
+
+/// Runs `verb` on the machine, logging its output as it comes. Whether the agent reported success.
+priv fn ssh_stream(s: Settings, t: Target, verb: str, minutes: u64, log: str -> ()) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { DriverError }
+{
+    let (key, copied) = copy_key(s.ssh_key_file)?
+    defer { if copied { quiet_remove(key) } }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let command = ssh_command(s, t, key, verb)?
+    let child = std.sys.spawn_io(command, options) catch { e => fail DriverError { message: "cannot run ssh: ${e.kind}" } }
+    let deadline = std.sys.Clock.now() + minutes * MINUTE_NS
+    let ok = false
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        let left = if now < deadline { deadline - now } else { 0 }
+        let got = try child.read_stdout_within(mut pending, left)
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+                each_line(mut pending, false) { line => ok = take_line(line, ok, log) }
+            },
+            .Err(e) => {
+                child.abort()
+                if e.kind is .TimedOut { log("Timed out after $minutes minutes") } else { log("error: ssh: ${e.kind}") }
+                return false
+            },
+        }
+    }
+    each_line(mut pending, true) { line => ok = take_line(line, ok, log) }
+    let exit = child.close_exit() catch { e => fail DriverError { message: "ssh: ${e.kind}" } }
+    ok && exit is std.sys.Exit.Code { code: 0 }
+}
+
+/// Logs a line, or for the agent's closing `@@RESULT {"ok": true}` returns its verdict.
+priv fn take_line(line: str, ok: bool, log: str -> ()) -> bool {
+    if !line.starts_with("@@RESULT ") {
+        log(line)
+        return ok
+    }
+    let v = std.json.Value.parse(line[9..line.len()]) catch { _ => return ok }
+    let .Some(verdict) = v.get_view("ok") else { return false }
+    verdict.as_bool() ?? false
+}
+
+/// Hands over every complete line in `pending` and removes it; with `end`, also an unfinished one.
+/// Progress bars redraw with a bare carriage return, which counts as a line end too.
+priv fn each_line(mut pending: std.bytes.Bytes, end: bool, f: str -> ()) {
+    let text = pending.view_of()
+    let from: u64 = 0
+    let lines: Vec<str> = []
+    for i in 0..text.len() {
+        if text[i] != '\n' && text[i] != '\r' { continue }
+        // The second half of "\r\n" ends no line of its own.
+        if text[i] == '\n' && i > 0 && text[i - 1] == '\r' {
+            from = i + 1
+            continue
+        }
+        lines.push(std.text.from_utf8_lossy(text[from..i]).trim_end())
+        from = i + 1
+    }
+    if end && from < text.len() {
+        lines.push(std.text.from_utf8_lossy(text[from..text.len()]).trim_end())
+        from = text.len()
+    }
+    pending.consume(from)
+    for l in lines { f(l) }
+}

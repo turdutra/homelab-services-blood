@@ -1,0 +1,6 @@
+Workspace {
+    members: ["common", "service", "immich-face-to-album", "radicale-bridge", "homelab-updater"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

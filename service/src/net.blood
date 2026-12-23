@@ -1,0 +1,77 @@
+/// Outgoing connections, for requests `http.Client` cannot make: WebDAV methods, and TLS checked
+/// against a given certificate instead of the system's.
+namespace service
+
+/// A connection or request that failed, in words for the user.
+pub struct NetError {
+    message: str,
+}
+
+/// Who a TLS server must prove to be.
+pub struct Trust {
+    /// Trusted certificates; the system's when absent.
+    roots: Option<tls.TrustStore> = .None,
+    /// The name the certificate must carry; the URL's host when absent.
+    server_name: Option<str> = .None,
+}
+
+priv fn left(deadline: u64) -> std.os.Timespec needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ns = if deadline > now { deadline - now } else { 1 }
+    std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
+}
+
+priv fn dial(url: http.Url, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock, http.HostLookup } fails { NetError } {
+    let addrs = http.HostLookup.resolve(url.host) catch {
+        e => fail NetError { message: "cannot resolve ${url.host}: $e" },
+    }
+    let why = "${url.host} has no IPv4 address"
+    for addr in addrs {
+        if http.parse_ip(addr) is .Some(http.Ip.V4 { addr: bits }) {
+            let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), url.port)
+            match move (try std.sys.Net.connect(to, .Some(left(deadline)))) {
+                .Ok(fd) => return fd,
+                .Err(e) => { why = "cannot connect to ${url.host}:${url.port}: ${e.kind}" },
+            }
+        }
+    }
+    fail NetError { message: why }
+}
+
+priv fn tls_config(url: http.Url, trust: Trust) -> tls.ClientConfig needs { std.sys.TlsRoots } fails { NetError } {
+    let host = trust.server_name.clone() ?? url.host.clone()
+    let name = tls.ServerName.parse(host) catch { _ => fail NetError { message: "invalid TLS server name $host" } }
+    let roots = match trust.roots {
+        .Some(given) => given.clone(),
+        .None => tls.TrustStore.system() catch { _ => fail NetError { message: "cannot load the system's certificates" } },
+    }
+    tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }
+}
+
+/// 32 random bytes.
+priv fn seed() -> [u8; 32] needs { std.sys.Random } fails { NetError } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail NetError { message: "no randomness available" } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+/// Opens a connection to `url`'s host, with TLS for `https`.
+pub fn connect(url: http.Url, trust: Trust, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { NetError }
+{
+    if url.scheme is .Http {
+        let fd = dial(url, deadline)?
+        return http.Socket.from_fd(move fd) catch { e => fail NetError { message: "cannot connect to ${url.host}: ${e.kind}" } }
+    }
+    let config = tls_config(url, trust)?
+    let random = seed()?
+    let fd = dial(url, deadline)?
+    let hs = tls.io.Handshake.client_manual(config, move fd, random, std.sys.Clock.wall())
+    http.Socket.handshake(move hs, deadline) catch {
+        std.sys.IoError { kind, .. } => fail NetError { message: "TLS handshake with ${url.host} failed: $kind" },
+        tls.Error.Cert { fault, .. } => fail NetError { message: "certificate of ${url.host} was rejected: $fault" },
+        tls.Error.Alert { code, .. } => fail NetError { message: "${url.host} refused the TLS handshake (alert $code); it must support TLS 1.3" },
+        _ => fail NetError { message: "TLS handshake with ${url.host} failed; it must support TLS 1.3" },
+    }
+}

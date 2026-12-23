@@ -1,0 +1,10 @@
+**
+!common
+!service
+!immich-face-to-album
+!radicale-bridge
+!homelab-updater
+!workspace.blood
+!package.lock
+!requirements-test.txt
+**/__pycache__

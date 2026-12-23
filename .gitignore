@@ -1,0 +1,8 @@
+.blood/
+build/
+__pycache__/
+.pytest_cache/
+.env
+config/
+data/
+secrets/

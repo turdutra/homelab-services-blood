@@ -1,0 +1,23 @@
+# Example deployment (TrueNAS custom app YAML or plain docker compose).
+# Put secrets in a .env next to this file (see README).
+services:
+  radicale-bridge:
+    image: ghcr.io/turdutra/radicale-bridge-blood:latest
+    container_name: radicale-bridge
+    restart: unless-stopped
+    ports:
+      - "18080:8080" # Homarr reaches the bridge at http://<truenas-ip>:18080
+    environment:
+      CALDAV_URL: ${CALDAV_URL}
+      CALDAV_USERNAME: ${CALDAV_USERNAME}
+      CALDAV_PASSWORD: ${CALDAV_PASSWORD}
+      BRIDGE_TOKEN: ${BRIDGE_TOKEN}
+      TZ: ${TZ:-UTC}
+      # CALENDARS: personal,tasks   # optional: only expose these collections
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    labels:
+      # Only needed if Watchtower runs with --label-enable (WATCHTOWER_LABEL_ENABLE=true).
+      com.centurylinklabs.watchtower.enable: "true"

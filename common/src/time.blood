@@ -1,0 +1,19 @@
+/// Timestamps as Python's `datetime.isoformat()` writes them, so stored state and API replies
+/// keep the format the Python versions used.
+namespace common
+
+priv fn push_micros(mut out: str, ns: u32) {
+    let micros = ns.to_u64() / 1000
+    if micros == 0 { return }
+    out.push(".")
+    std.text.push_u64_pad_start(mut out, micros, 6, std.text.Char('0'))
+}
+
+/// `2026-12-22T10:00:00.123456+00:00`; the fraction is left out when it is zero.
+pub fn iso_utc(t: std.time.Timestamp) -> str {
+    let dt = std.time.utc(t)
+    let out = "${std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")}"
+    push_micros(mut out, dt.time.nano)
+    out.push("+00:00")
+    out
+}

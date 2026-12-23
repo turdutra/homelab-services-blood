@@ -1,0 +1,55 @@
+/// A small JSON API over a CalDAV server (Radicale) for Homarr custom widgets.
+namespace radicale_bridge
+
+priv struct Misconfigured {
+    message: str,
+}
+
+priv fn required(name: str) -> str needs { std.sys.Env } fails { Misconfigured } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.len() == 0 { fail Misconfigured { message: "$name is not set" } }
+    v
+}
+
+priv fn id_list(name: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for one in (std.sys.Env.var(name) ?? "").split(",") {
+        if one.trim().len() > 0 { out.push(one.trim()) }
+    }
+    out
+}
+
+priv fn settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Misconfigured } {
+    let raw = required("CALDAV_URL")?
+    let url = http.parse_url(raw) catch { _ => fail Misconfigured { message: "CALDAV_URL is not an http or https URL" } }
+    let zone = std.sys.Env.var("TZ") ?? ""
+    if zone.len() == 0 { zone = "UTC" }
+    let _ = open_zones(zone) catch { _ => fail Misconfigured { message: "TZ is not a known time zone: $zone" } }
+    Settings {
+        account: Account { url, username: required("CALDAV_USERNAME")?, password: required("CALDAV_PASSWORD")? },
+        token: std.sys.Env.var("BRIDGE_TOKEN") ?? "",
+        home_zone: zone,
+        calendars: id_list("CALENDARS"),
+        address_books: id_list("ADDRESSBOOKS"),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    if (std.os.args().get_cloned(0) ?? "") == "--health" {
+        return provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            if service.healthy() { 0 } else { 1 }
+        }
+    }
+    let why: str = try {
+        let s = settings()?
+        provide { http.DnsLookup, std.tasks.PoolTasks } {
+            provide { Bridge(s) } { service.serve(service.port(), routes(), service.watch_signals()?)? }
+        }
+        return 0
+    } catch {
+        Misconfigured { message } => message,
+        service.ServeError { message } => message,
+    }
+    std.sys.Stdio.eprintln("radicale-bridge: $why")
+    1
+}

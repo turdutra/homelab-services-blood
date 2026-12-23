@@ -1,0 +1,262 @@
+/// What is known about each machine, and the jobs run on them.
+namespace homelab_updater
+
+/// Log lines kept per job.
+priv const LOG_LINES: u64 = 400
+/// Finished jobs kept for `/jobs/{id}`.
+priv const JOBS: u64 = 200
+
+@derive(std.Json)
+priv struct Update {
+    name: str,
+    current: str = "",
+    available: str = "",
+    /// `upgrade` or `images` for TrueNAS apps.
+    @std.Json(rename: "type", omit_empty: true) kind: Option<str> = .None,
+}
+
+/// The outcome of the last check. Also the format of `state.json`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Checked {
+    @std.Json(omit_empty: true) kind: Option<str> = .None,
+    os: str = "",
+    items: Vec<Update> = [],
+    reboot_required: bool = false,
+    error: str = "",
+    checked_at: Option<str> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum Action {
+    Check,
+    Update,
+    Reboot,
+}
+
+priv fn action_name(a: Action) -> str {
+    match a {
+        .Check => "check",
+        .Update => "update",
+        .Reboot => "reboot",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum JobState {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+priv struct Job {
+    id: str,
+    target: str,
+    action: Action,
+    /// The one app to update; empty for all.
+    item: str,
+    state: JobState = .Running,
+    started_at: str,
+    finished_at: Option<str> = .None,
+    log: Vec<str>,
+}
+
+priv struct State {
+    config: Config,
+    config_error: str = "",
+    results: Map<str, Checked>,
+    /// Oldest first.
+    jobs: Vec<Job>,
+    /// Jobs no runner has taken yet, oldest first.
+    pending: Vec<Request>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JobJson {
+    id: str,
+    target: str,
+    action: str,
+    item: str,
+    state: str,
+    running: bool,
+    started_at: str,
+    finished_at: Option<str>,
+    label: str,
+    tail: str,
+    last_line: str,
+    @std.Json(omit_empty: true) log: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TargetJson {
+    id: str,
+    name: str,
+    @std.Json(rename: "type") type_name: str,
+    kind: str,
+    os: str,
+    status: str,
+    status_label: str,
+    update_count: u64,
+    items: Vec<Update>,
+    items_preview: str,
+    per_item: bool,
+    reboot_required: bool,
+    error: str,
+    checked_at: Option<str>,
+    checked_label: str,
+    allow_update: bool,
+    allow_reboot: bool,
+    can_update: bool,
+    can_reboot: bool,
+    running: bool,
+    job: Option<JobJson>,
+}
+
+/// `Updating jellyfin…`, `Check finished`.
+priv fn job_label(j: Job) -> str {
+    let item = if j.item.len() > 0 { " ${j.item}" } else { "" }
+    if j.state is .Running {
+        let what = match j.action {
+            .Check => "Checking",
+            .Update => "Updating",
+            .Reboot => "Rebooting",
+        }
+        return "$what$item…"
+    }
+    let what = match j.action {
+        .Check => "Check",
+        .Update => "Update",
+        .Reboot => "Reboot",
+    }
+    "$what$item ${if j.state is .Succeeded { "finished" } else { "failed" }}"
+}
+
+/// The last four lines that are not blank.
+priv fn tail_of(j: Job) -> Vec<str> {
+    let lines: Vec<str> = []
+    for l in j.log {
+        if l.trim().len() > 0 { lines.push(l.clone()) }
+    }
+    if lines.len() > 4 { lines.slice(lines.len() - 4, lines.len()) } else { lines }
+}
+
+priv fn job_json(j: Job, full: bool) -> JobJson {
+    let tail = tail_of(j)
+    JobJson {
+        id: j.id.clone(),
+        target: j.target.clone(),
+        action: action_name(j.action),
+        item: j.item.clone(),
+        state: match j.state {
+            .Running => "running",
+            .Succeeded => "succeeded",
+            .Failed => "failed",
+        },
+        running: j.state is .Running,
+        started_at: j.started_at.clone(),
+        finished_at: j.finished_at.clone(),
+        label: job_label(j),
+        tail: std.text.join(tail, "\n"),
+        last_line: if tail.len() > 0 { tail[tail.len() - 1].clone() } else { "" },
+        log: if full { .Some(std.text.join(j.log, "\n")) } else { .None },
+    }
+}
+
+/// `5 min ago`, from an ISO timestamp.
+priv fn ago(then: Option<str>, now: std.time.Timestamp) -> str {
+    let .Some(text) = then else { return "never" }
+    let at = std.time.parse_rfc3339(text) catch { _ => return "never" }
+    let seconds = (now.ns - at.ns) / 1_000_000_000
+    if seconds < 60 { "just now" }
+    else if seconds < 3600 { "${seconds / 60} min ago" }
+    else if seconds < 86400 { "${seconds / 3600} h ago" }
+    else { "${seconds / 86400} d ago" }
+}
+
+/// Names joined by commas; those past `max` only counted, `more` saying how.
+priv fn preview(items: Vec<Update>, max: u64, more: u64 -> str) -> str {
+    let names: Vec<str> = []
+    for u in items {
+        if names.len() < max { names.push(u.name.clone()) }
+    }
+    let out = std.text.join(names, ", ")
+    if items.len() > max { out.push(more(items.len() - max)) }
+    out
+}
+
+priv fn latest_job(s: State, target: str) -> Option<Job> {
+    let found: Option<Job> = .None
+    for j in s.jobs {
+        if j.target == target { found = .Some(j.clone()) }
+    }
+    found
+}
+
+priv fn target_json(s: State, t: Target, now: std.time.Timestamp) -> TargetJson {
+    let r = s.results.get_cloned(t.id) ?? Checked {}
+    let job = latest_job(s, t.id)
+    let running = false
+    let status = "ok"
+    let label = "Up to date"
+    let n = r.items.len()
+    if job is .Some(j) && j.state is .Running {
+        running = true
+        status = "running"
+        label = job_label(j)
+    } else if r.error.len() > 0 {
+        status = "error"
+        label = "Error"
+    } else if r.checked_at is .None {
+        status = "unknown"
+        label = "Not checked yet"
+    } else if n > 0 {
+        status = "updates"
+        label = "$n update${if n == 1 { "" } else { "s" }}"
+    }
+    let shown: Option<JobJson> = .None
+    if job is .Some(j) { shown = .Some(job_json(j, false)) }
+    TargetJson {
+        id: t.id.clone(),
+        name: t.name.clone(),
+        type_name: t.kind.clone(),
+        kind: r.kind.clone() ?? t.kind.clone(),
+        os: r.os.clone(),
+        status,
+        status_label: label,
+        update_count: n,
+        items: r.items.clone(),
+        items_preview: preview(r.items, 6) { extra => " +$extra" },
+        per_item: t.kind == "truenas",
+        reboot_required: r.reboot_required,
+        error: r.error.clone(),
+        checked_at: r.checked_at.clone(),
+        checked_label: ago(r.checked_at, now),
+        allow_update: t.allow_update,
+        allow_reboot: t.allow_reboot,
+        can_update: t.allow_update && n > 0 && !running,
+        can_reboot: t.allow_reboot && !running,
+        running,
+        job: shown,
+    }
+}
+
+/// Appends to a job's log, dropping its oldest lines past the limit.
+priv fn append_log(mut s: State, job: str, line: str) {
+    for j in mut s.jobs {
+        if j.id == job {
+            if j.log.len() >= LOG_LINES { let _ = try j.log.remove(0) }
+            j.log.push(line.clone())
+        }
+    }
+}
+
+/// Drops the oldest finished jobs past the limit, but never a target's latest.
+priv fn trim_jobs(mut s: State) {
+    let i: u64 = 0
+    while s.jobs.len() > JOBS && i < s.jobs.len() {
+        let latest = (latest_job(s, s.jobs[i].target)) ?? s.jobs[i].clone()
+        if s.jobs[i].state is .Running || latest.id == s.jobs[i].id { i += 1 } else { let _ = try s.jobs.remove(i) }
+    }
+}

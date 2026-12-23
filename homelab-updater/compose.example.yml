@@ -1,0 +1,24 @@
+# Example deployment (TrueNAS custom app YAML or plain docker compose).
+# Put secrets in a .env next to this file (see README).
+services:
+  homelab-updater:
+    image: ghcr.io/turdutra/homelab-updater-blood:latest
+    container_name: homelab-updater
+    restart: unless-stopped
+    ports:
+      - "18081:8080" # Homarr reaches the updater at http://<truenas-ip>:18081
+    environment:
+      BRIDGE_TOKEN: ${BRIDGE_TOKEN}
+      # NTFY_URL: https://ntfy.sh/your-secret-topic   # optional notifications
+      # NTFY_TOKEN: ${NTFY_TOKEN}
+    volumes:
+      - ./config:/config:ro    # targets.yml + id_ed25519 (the updater's SSH private key)
+      - ./data:/data           # state + pinned SSH host keys; must be writable by uid 568 (apps)
+      - ./secrets:/secrets:ro  # one API key file per TrueNAS; readable only by uid 568 (apps)
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    labels:
+      # Only needed if Watchtower runs with --label-enable (WATCHTOWER_LABEL_ENABLE=true).
+      com.centurylinklabs.watchtower.enable: "true"
